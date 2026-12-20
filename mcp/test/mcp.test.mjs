@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { validateBaseUrl } from "../src/client.mjs";
 import { TOOLS, handleToolCall } from "../src/mcp.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 describe("ai-security-brain-mcp", () => {
   it("exposes all 6 security brain MCP tools", () => {
@@ -24,8 +29,8 @@ describe("ai-security-brain-mcp", () => {
 
   it("routes tool calls to expected /api/v1 endpoints", async () => {
     const seen = [];
-    const mockCaller = async (path, opts) => {
-      seen.push({ path, opts });
+    const mockCaller = async (pathStr, opts) => {
+      seen.push({ path: pathStr, opts });
       return { ok: true };
     };
     await handleToolCall("query_security_graph", { tenant_id: "t1", query: "phi db" }, mockCaller);
@@ -46,5 +51,13 @@ describe("ai-security-brain-mcp", () => {
     assert.equal(seen[3].path, "/api/v1/patches/synthesize");
     assert.equal(seen[4].path, "/api/v1/compliance/posture?tenant_id=t1");
     assert.equal(seen[5].path, "/api/v1/audit/verify");
+  });
+
+  it("keeps server.json aligned with package.json and <= 100 char registry limit", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "../package.json"), "utf8"));
+    const srv = JSON.parse(fs.readFileSync(path.join(__dirname, "../server.json"), "utf8"));
+    assert.equal(srv.version, pkg.version);
+    assert.equal(srv.name, pkg.mcpName);
+    assert.ok(srv.description.length > 0 && srv.description.length <= 100);
   });
 });

@@ -19,9 +19,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "24"
       - name: Run MCP unit tests
         run: node --test test/mcp.test.mjs
+      - name: Ensure npm supports Trusted Publishing (>=11.5.1)
+        run: |
+          if ! node -e "const [maj,min,pat] = process.argv[1].split('.').map(Number); process.exit(maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1))) ? 0 : 1)" "$(npm --version)"; then
+            npm install -g npm@latest
+          fi
       - name: Publish to npm (Trusted Publishing or NPM_TOKEN)
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -31,12 +36,22 @@ jobs:
           FOUND=$(npm view "${PKG_NAME}@${PKG_VERSION}" version --registry=https://registry.npmjs.org 2>/dev/null || true)
           if [ "$FOUND" = "$PKG_VERSION" ]; then
             echo "${PKG_NAME}@${PKG_VERSION} already published to npm."
-          elif [ -n "${NPM_TOKEN:-}" ]; then
+            exit 0
+          fi
+
+          if [ -n "${NPM_TOKEN:-}" ]; then
             TMP_NPMRC=$(mktemp)
             chmod 600 "$TMP_NPMRC"
             trap 'rm -f "$TMP_NPMRC"' EXIT
             printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$TMP_NPMRC"
             NPM_CONFIG_USERCONFIG="$TMP_NPMRC" npm publish --access public --provenance --registry=https://registry.npmjs.org
-          else
-            npm publish --access public --provenance --registry=https://registry.npmjs.org
+            exit 0
           fi
+
+          ANY_VERSION=$(npm view "${PKG_NAME}" version --registry=https://registry.npmjs.org 2>/dev/null || true)
+          if [ -z "$ANY_VERSION" ]; then
+            echo "::notice::${PKG_NAME} is not yet published on npm and NPM_TOKEN is unset. Run one-time 'npm login && cd mcp && npm publish --access public' then link GitHub Actions Trusted Publishing on npmjs.com."
+            exit 0
+          fi
+
+          npm publish --access public --provenance --registry=https://registry.npmjs.org
