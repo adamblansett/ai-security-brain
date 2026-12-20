@@ -1,0 +1,972 @@
+"""FastAPI v1 router exposing all AegisBrain endpoints."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agents.pipeline import run_five_agent_investigation
+from app.compliance.service import (
+    compile_signed_evidence_bundle,
+    compute_compliance_posture,
+    verify_signed_evidence_bundle,
+)
+from app.connectors.orchestrator import list_connectors
+from app.core.config import Settings, get_settings
+from app.core.security import (
+    ActorContext,
+    check_separation_of_duties,
+    get_current_actor,
+    issue_token,
+    require_roles,
+)
+from app.db.models import (
+    ApprovalRequest,
+    AttackPath,
+    AuditEvent,
+    DriftFinding,
+    GraphSnapshot,
+    Investigation,
+    RemediationPatch,
+    Tenant,
+)
+from app.db.session import get_db
+from app.drift.scanner import evaluate_graph_drift
+from app.governance.service import append_audit_event, verify_audit_chain
+from app.graph.service import (
+    capture_snapshot,
+    get_tenant_graph,
+    semantic_search_nodes,
+    upsert_edge,
+    upsert_node,
+)
+from app.llm.pii import redact_pii_and_secrets
+from app.patches.synthesizer import synthesize_patch
+from app.seed.demo import seed_demo_data
+from app.simulation.engine import simulate_attack_paths
+
+router = APIRouter()
+
+
+class TokenRequest(BaseModel):
+    actor_id: str = Field(min_length=2, max_length=120)
+    role: str = Field(default="analyst")
+    tenant_id: str | None = None
+
+
+class TenantCreate(BaseModel):
+    slug: str = Field(min_length=2, max_length=80)
+    name: str = Field(min_length=2, max_length=160)
+    edition: str = Field(default="startup_saas")
+    parent_msp_id: str | None = None
+    llm_egress_policy: str = Field(default="zero_egress")
+
+
+class NodeUpsert(BaseModel):
+    tenant_id: str
+    external_key: str
+    node_kind: str
+    label: str
+    risk_score: float = 0.0
+    crown_jewel: bool = False
+    internet_exposed: bool = False
+    attributes: dict[str, Any] = Field(default_factory=dict)
+
+
+class EdgeUpsert(BaseModel):
+    tenant_id: str
+    source_id: str
+    target_id: str
+    edge_kind: str
+    weight: float = 1.0
+    exploitability: float = 0.5
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class SimulateRequest(BaseModel):
+    tenant_id: str
+    entry_node_id: str | None = None
+    max_hops: int = 6
+    limit: int = 10
+
+
+class InvestigationRequest(BaseModel):
+    tenant_id: str
+    title: str = Field(min_length=3, max_length=240)
+    entry_node_id: str | None = None
+
+
+class DriftScanRequest(BaseModel):
+    tenant_id: str
+
+
+class PatchSynthesizeRequest(BaseModel):
+    tenant_id: str
+    patch_kind: str
+    title: str
+    resource_key: str
+    rule_id: str = "BRAIN-MANUAL"
+    drift_finding_id: str | None = None
+    investigation_id: str | None = None
+    estimated_risk_reduction_pct: float = 45.0
+
+
+class ApprovalDecision(BaseModel):
+    decision: str = Field(pattern="^(approved|rejected)$")
+    note: str = ""
+
+
+class PiiRedactRequest(BaseModel):
+    text: str
+
+
+class BundleVerifyRequest(BaseModel):
+    bundle: dict[str, Any]
+
+
+async def _require_tenant(db: AsyncSession, tenant_id: str) -> Tenant:
+    res = await db.execute(select(Tenant).where(Tenant.id == tenant_id))
+    tenant = res.scalar_one_or_none()
+    if tenant is None:
+        raise HTTPException(status_code=404, detail=f"Tenant not found: {tenant_id}")
+    return tenant
+
+
+@router.get("/health")
+async def health(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "ai-security-brain",
+        "version": settings.app_version,
+        "brain_mode": settings.brain_mode,
+        "llm_provider": settings.llm_provider,
+    }
+
+
+@router.get("/health/live")
+async def health_live() -> dict[str, str]:
+    return {"status": "live"}
+
+
+@router.get("/health/ready")
+async def health_ready(db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    await db.execute(text("SELECT 1"))
+    return {"status": "ready"}
+
+
+@router.get("/metrics", response_class=PlainTextResponse)
+async def metrics(db: AsyncSession = Depends(get_db)) -> str:
+    t_count = len((await db.execute(select(Tenant.id))).scalars().all())
+    d_count = len((await db.execute(select(DriftFinding.id))).scalars().all())
+    p_count = len((await db.execute(select(RemediationPatch.id))).scalars().all())
+    a_count = len(
+        (await db.execute(select(ApprovalRequest.id).where(ApprovalRequest.status == "pending")))
+        .scalars()
+        .all()
+    )
+    return (
+        "# HELP aegisbrain_tenants_total Number of registered tenants\n"
+        "# TYPE aegisbrain_tenants_total gauge\n"
+        f"aegisbrain_tenants_total {t_count}\n"
+        f"aegisbrain_drift_findings_total {d_count}\n"
+        f"aegisbrain_patches_total {p_count}\n"
+        f"aegisbrain_pending_approvals {a_count}\n"
+    )
+
+
+@router.get("/auth/me")
+async def auth_me(actor: ActorContext = Depends(get_current_actor)) -> dict[str, Any]:
+    return {"actor_id": actor.actor_id, "role": actor.role, "tenant_id": actor.tenant_id}
+
+
+@router.post("/auth/token")
+async def auth_token(
+    req: TokenRequest,
+    settings: Settings = Depends(get_settings),
+) -> dict[str, str]:
+    if settings.app_env == "production":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Self-service token minting is disabled in production.",
+        )
+    try:
+        tok = issue_token(req.actor_id, req.role, settings.auth_secret_key, req.tenant_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"access_token": tok, "token_type": "bearer"}
+
+
+@router.post("/seed/demo")
+async def seed_demo(
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    return await seed_demo_data(db, settings)
+
+
+@router.get("/tenants")
+async def list_tenants(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = (await db.execute(select(Tenant).order_by(Tenant.created_at.asc()))).scalars().all()
+    return [
+        {
+            "id": t.id,
+            "slug": t.slug,
+            "name": t.name,
+            "edition": t.edition,
+            "parent_msp_id": t.parent_msp_id,
+            "llm_egress_policy": t.llm_egress_policy,
+        }
+        for t in rows
+    ]
+
+
+@router.post("/tenants", status_code=201)
+async def create_tenant(
+    req: TenantCreate,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(require_roles("msp_admin", "platform_admin")),
+) -> dict[str, Any]:
+    existing = (
+        await db.execute(select(Tenant).where(Tenant.slug == req.slug))
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="Tenant slug already exists")
+    tenant = Tenant(
+        slug=req.slug,
+        name=req.name,
+        edition=req.edition,
+        parent_msp_id=req.parent_msp_id,
+        llm_egress_policy=req.llm_egress_policy,
+    )
+    db.add(tenant)
+    await db.flush()
+    await append_audit_event(
+        db,
+        tenant_id=tenant.id,
+        event_type="tenant.created",
+        actor_id=actor.actor_id,
+        payload={"slug": tenant.slug, "edition": tenant.edition},
+    )
+    await db.commit()
+    return {
+        "id": tenant.id,
+        "slug": tenant.slug,
+        "name": tenant.name,
+        "edition": tenant.edition,
+        "llm_egress_policy": tenant.llm_egress_policy,
+    }
+
+
+@router.get("/tenants/msp-rollup")
+async def msp_rollup(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    tenants = (await db.execute(select(Tenant).order_by(Tenant.name.asc()))).scalars().all()
+    items: list[dict[str, Any]] = []
+    for t in tenants:
+        drifts = list(
+            (await db.execute(select(DriftFinding).where(DriftFinding.tenant_id == t.id)))
+            .scalars()
+            .all()
+        )
+        pending = len(
+            (
+                await db.execute(
+                    select(ApprovalRequest.id).where(
+                        ApprovalRequest.tenant_id == t.id, ApprovalRequest.status == "pending"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        posture = compute_compliance_posture(drifts)
+        critical_drifts = sum(1 for d in drifts if d.severity == "critical" and d.status == "open")
+        items.append(
+            {
+                "tenant_id": t.id,
+                "slug": t.slug,
+                "name": t.name,
+                "edition": t.edition,
+                "llm_egress_policy": t.llm_egress_policy,
+                "open_drifts": sum(1 for d in drifts if d.status == "open"),
+                "critical_drifts": critical_drifts,
+                "pending_approvals": pending,
+                "compliance_readiness_pct": posture["overall_readiness_pct"],
+            }
+        )
+    return {"tenant_count": len(items), "clients": items}
+
+
+@router.get("/overview")
+async def overview(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    tenant = await _require_tenant(db, tenant_id)
+    nodes, edges = await get_tenant_graph(db, tenant_id)
+    sim = simulate_attack_paths(nodes, edges, limit=5)
+    drifts = list(
+        (await db.execute(select(DriftFinding).where(DriftFinding.tenant_id == tenant_id)))
+        .scalars()
+        .all()
+    )
+    patches = list(
+        (await db.execute(select(RemediationPatch).where(RemediationPatch.tenant_id == tenant_id)))
+        .scalars()
+        .all()
+    )
+    approvals = list(
+        (
+            await db.execute(
+                select(ApprovalRequest).where(
+                    ApprovalRequest.tenant_id == tenant_id, ApprovalRequest.status == "pending"
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    posture = compute_compliance_posture(drifts)
+    audit_status = await verify_audit_chain(db)
+    return {
+        "tenant": {
+            "id": tenant.id,
+            "slug": tenant.slug,
+            "name": tenant.name,
+            "edition": tenant.edition,
+            "llm_egress_policy": tenant.llm_egress_policy,
+        },
+        "brain_mode": settings.brain_mode,
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+        "crown_jewel_count": sum(1 for n in nodes if n.crown_jewel),
+        "attack_paths_found": sim["paths_found"],
+        "peak_attack_score": sim["max_score"],
+        "top_choke_points": sim["choke_points"][:3],
+        "open_drifts": sum(1 for d in drifts if d.status == "open"),
+        "staged_patches": len(patches),
+        "pending_approvals": len(approvals),
+        "compliance_readiness_pct": posture["overall_readiness_pct"],
+        "audit_chain_valid": audit_status["valid"],
+    }
+
+
+@router.get("/graph")
+async def get_graph(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    await _require_tenant(db, tenant_id)
+    nodes, edges = await get_tenant_graph(db, tenant_id)
+    return {
+        "nodes": [
+            {
+                "id": n.id,
+                "external_key": n.external_key,
+                "node_kind": n.node_kind,
+                "label": n.label,
+                "risk_score": n.risk_score,
+                "crown_jewel": n.crown_jewel,
+                "internet_exposed": n.internet_exposed,
+                "attributes": n.attributes,
+            }
+            for n in nodes
+        ],
+        "edges": [
+            {
+                "id": e.id,
+                "source_id": e.source_id,
+                "target_id": e.target_id,
+                "edge_kind": e.edge_kind,
+                "weight": e.weight,
+                "exploitability": e.exploitability,
+                "evidence": e.evidence,
+            }
+            for e in edges
+        ],
+    }
+
+
+@router.post("/graph/nodes", status_code=201)
+async def create_node(
+    req: NodeUpsert,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    await _require_tenant(db, req.tenant_id)
+    try:
+        node = await upsert_node(
+            db,
+            tenant_id=req.tenant_id,
+            external_key=req.external_key,
+            node_kind=req.node_kind,
+            label=req.label,
+            risk_score=req.risk_score,
+            crown_jewel=req.crown_jewel,
+            internet_exposed=req.internet_exposed,
+            attributes=req.attributes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await capture_snapshot(db, req.tenant_id)
+    await append_audit_event(
+        db,
+        tenant_id=req.tenant_id,
+        event_type="graph.node_upserted",
+        actor_id=actor.actor_id,
+        payload={"node_id": node.id, "external_key": node.external_key},
+    )
+    await db.commit()
+    return {"id": node.id, "external_key": node.external_key, "node_kind": node.node_kind}
+
+
+@router.post("/graph/edges", status_code=201)
+async def create_edge(
+    req: EdgeUpsert,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    await _require_tenant(db, req.tenant_id)
+    try:
+        edge = await upsert_edge(
+            db,
+            tenant_id=req.tenant_id,
+            source_id=req.source_id,
+            target_id=req.target_id,
+            edge_kind=req.edge_kind,
+            weight=req.weight,
+            exploitability=req.exploitability,
+            evidence=req.evidence,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await append_audit_event(
+        db,
+        tenant_id=req.tenant_id,
+        event_type="graph.edge_upserted",
+        actor_id=actor.actor_id,
+        payload={"edge_id": edge.id, "edge_kind": edge.edge_kind},
+    )
+    await db.commit()
+    return {"id": edge.id, "edge_kind": edge.edge_kind}
+
+
+@router.get("/graph/search")
+async def search_graph(
+    tenant_id: str = Query(...),
+    q: str = Query(..., min_length=1),
+    limit: int = Query(8, ge=1, le=50),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    await _require_tenant(db, tenant_id)
+    results = await semantic_search_nodes(db, tenant_id, q, limit=limit)
+    return {"query": q, "results": results}
+
+
+@router.post("/attack-paths/simulate")
+async def run_simulation(
+    req: SimulateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    await _require_tenant(db, req.tenant_id)
+    nodes, edges = await get_tenant_graph(db, req.tenant_id)
+    sim = simulate_attack_paths(
+        nodes, edges, entry_node_id=req.entry_node_id, max_hops=req.max_hops, limit=req.limit
+    )
+    for p in sim["attack_paths"][:5]:
+        db.add(
+            AttackPath(
+                tenant_id=req.tenant_id,
+                entry_node_id=p["entry_node_id"],
+                target_node_id=p["target_node_id"],
+                composite_score=p["composite_score"],
+                hop_chain=p["hop_chain"],
+                choke_points=sim["choke_points"],
+            )
+        )
+    await db.commit()
+    return sim
+
+
+@router.get("/attack-paths")
+async def list_attack_paths(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    rows = (
+        (
+            await db.execute(
+                select(AttackPath)
+                .where(AttackPath.tenant_id == tenant_id)
+                .order_by(AttackPath.composite_score.desc())
+                .limit(20)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": ap.id,
+            "entry_node_id": ap.entry_node_id,
+            "target_node_id": ap.target_node_id,
+            "composite_score": ap.composite_score,
+            "hop_chain": ap.hop_chain,
+            "choke_points": ap.choke_points,
+        }
+        for ap in rows
+    ]
+
+
+@router.get("/investigations")
+async def list_investigations(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    rows = (
+        (
+            await db.execute(
+                select(Investigation)
+                .where(Investigation.tenant_id == tenant_id)
+                .order_by(Investigation.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": inv.id,
+            "title": inv.title,
+            "severity": inv.severity,
+            "status": inv.status,
+            "llm_provider_used": inv.llm_provider_used,
+            "agent_trace": inv.agent_trace,
+            "cited_evidence": inv.cited_evidence,
+        }
+        for inv in rows
+    ]
+
+
+@router.post("/investigations/run", status_code=201)
+async def run_investigation(
+    req: InvestigationRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    tenant = await _require_tenant(db, req.tenant_id)
+    nodes, edges = await get_tenant_graph(db, req.tenant_id)
+    result = await run_five_agent_investigation(
+        settings=settings,
+        tenant_egress_policy=tenant.llm_egress_policy,
+        title=req.title,
+        nodes=nodes,
+        edges=edges,
+        entry_node_id=req.entry_node_id,
+    )
+    inv = Investigation(
+        tenant_id=req.tenant_id,
+        title=req.title,
+        severity=result["severity"],
+        status="open",
+        llm_provider_used=result["llm_provider_used"],
+        agent_trace=result["agent_trace"],
+        cited_evidence=result["cited_evidence"],
+    )
+    db.add(inv)
+    await db.flush()
+    await append_audit_event(
+        db,
+        tenant_id=req.tenant_id,
+        event_type="investigation.completed",
+        actor_id=actor.actor_id,
+        payload={
+            "investigation_id": inv.id,
+            "evidence_hash": result["cited_evidence"]["evidence_hash"],
+        },
+    )
+    await db.commit()
+    return {
+        "id": inv.id,
+        "title": inv.title,
+        "severity": inv.severity,
+        "llm_provider_used": inv.llm_provider_used,
+        "agent_trace": inv.agent_trace,
+        "cited_evidence": inv.cited_evidence,
+    }
+
+
+@router.post("/drift/scan")
+async def run_drift_scan(
+    req: DriftScanRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    await _require_tenant(db, req.tenant_id)
+    nodes, edges = await get_tenant_graph(db, req.tenant_id)
+    raw = evaluate_graph_drift(nodes, edges)
+    created: list[dict[str, Any]] = []
+    for d in raw:
+        df = DriftFinding(
+            tenant_id=req.tenant_id,
+            domain=d["domain"],
+            rule_id=d["rule_id"],
+            severity=d["severity"],
+            title=d["title"],
+            resource_key=d["resource_key"],
+            control_codes=d["control_codes"],
+            diff_payload=d["diff_payload"],
+        )
+        db.add(df)
+        await db.flush()
+        created.append({"id": df.id, **d})
+    await append_audit_event(
+        db,
+        tenant_id=req.tenant_id,
+        event_type="drift.scanned",
+        actor_id=actor.actor_id,
+        payload={"findings_count": len(created)},
+    )
+    await db.commit()
+    return {"findings_count": len(created), "findings": created}
+
+
+@router.get("/drift/findings")
+async def list_drift_findings(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    rows = (
+        (
+            await db.execute(
+                select(DriftFinding)
+                .where(DriftFinding.tenant_id == tenant_id)
+                .order_by(DriftFinding.detected_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": d.id,
+            "domain": d.domain,
+            "rule_id": d.rule_id,
+            "severity": d.severity,
+            "title": d.title,
+            "resource_key": d.resource_key,
+            "control_codes": d.control_codes,
+            "status": d.status,
+            "diff_payload": d.diff_payload,
+        }
+        for d in rows
+    ]
+
+
+@router.get("/patches")
+async def list_patches(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    rows = (
+        (
+            await db.execute(
+                select(RemediationPatch)
+                .where(RemediationPatch.tenant_id == tenant_id)
+                .order_by(RemediationPatch.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": p.id,
+            "patch_kind": p.patch_kind,
+            "title": p.title,
+            "status": p.status,
+            "unified_diff": p.unified_diff,
+            "rollback_plan": p.rollback_plan,
+            "verification_cmd": p.verification_cmd,
+            "estimated_risk_reduction_pct": p.estimated_risk_reduction_pct,
+            "safety_verified": p.safety_verified,
+            "content_sha256": p.content_sha256,
+            "approval_id": p.approval_id,
+        }
+        for p in rows
+    ]
+
+
+@router.post("/patches/synthesize", status_code=201)
+async def create_patch(
+    req: PatchSynthesizeRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    await _require_tenant(db, req.tenant_id)
+    try:
+        synthesized = synthesize_patch(
+            patch_kind=req.patch_kind,
+            title=req.title,
+            resource_key=req.resource_key,
+            rule_id=req.rule_id,
+            estimated_risk_reduction_pct=req.estimated_risk_reduction_pct,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    patch = RemediationPatch(
+        tenant_id=req.tenant_id,
+        drift_finding_id=req.drift_finding_id,
+        investigation_id=req.investigation_id,
+        status="pending_approval",
+        **synthesized,
+    )
+    db.add(patch)
+    await db.flush()
+    approval = ApprovalRequest(
+        tenant_id=req.tenant_id,
+        action_type="dispatch_remediation_patch",
+        target_id=patch.id,
+        summary=patch.title,
+        status="pending",
+        requested_by=actor.actor_id,
+        payload={"patch_kind": patch.patch_kind, "sha256": patch.content_sha256},
+    )
+    db.add(approval)
+    await db.flush()
+    patch.approval_id = approval.id
+
+    await append_audit_event(
+        db,
+        tenant_id=req.tenant_id,
+        event_type="patch.staged",
+        actor_id=actor.actor_id,
+        payload={"patch_id": patch.id, "approval_id": approval.id},
+    )
+    await db.commit()
+    return {"id": patch.id, "approval_id": approval.id, "status": patch.status, **synthesized}
+
+
+@router.post("/patches/{patch_id}/dispatch")
+async def dispatch_patch(
+    patch_id: str,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(require_roles("sec_approver", "msp_admin", "platform_admin")),
+) -> dict[str, Any]:
+    """Dispatch a dry-run patch ONLY after HITL approval (returns HTTP 409 otherwise)."""
+    patch = (
+        await db.execute(select(RemediationPatch).where(RemediationPatch.id == patch_id))
+    ).scalar_one_or_none()
+    if patch is None:
+        raise HTTPException(status_code=404, detail="Patch not found")
+    if patch.status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"HITL approval required before dispatching patch {patch.id} "
+                f"(current status: {patch.status}, approval_id: {patch.approval_id})."
+            ),
+        )
+    patch.status = "dispatched_dry_run"
+    await append_audit_event(
+        db,
+        tenant_id=patch.tenant_id,
+        event_type="patch.dispatched_dry_run",
+        actor_id=actor.actor_id,
+        payload={"patch_id": patch.id, "sha256": patch.content_sha256},
+    )
+    await db.commit()
+    return {
+        "id": patch.id,
+        "status": patch.status,
+        "execution_mode": "dry_run_export_only",
+        "content_sha256": patch.content_sha256,
+    }
+
+
+@router.get("/approvals")
+async def list_approvals(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    rows = (
+        (
+            await db.execute(
+                select(ApprovalRequest)
+                .where(ApprovalRequest.tenant_id == tenant_id)
+                .order_by(ApprovalRequest.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": a.id,
+            "action_type": a.action_type,
+            "target_id": a.target_id,
+            "summary": a.summary,
+            "status": a.status,
+            "requested_by": a.requested_by,
+            "decided_by": a.decided_by,
+            "decision_note": a.decision_note,
+            "payload": a.payload,
+        }
+        for a in rows
+    ]
+
+
+@router.post("/approvals/{approval_id}/decide")
+async def decide_approval(
+    approval_id: str,
+    req: ApprovalDecision,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    actor: ActorContext = Depends(require_roles("sec_approver", "msp_admin", "platform_admin")),
+) -> dict[str, Any]:
+    approval = (
+        await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == approval_id))
+    ).scalar_one_or_none()
+    if approval is None:
+        raise HTTPException(status_code=404, detail="Approval request not found")
+    if approval.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Approval already decided: {approval.status}")
+
+    check_separation_of_duties(
+        approval.requested_by, actor.actor_id, settings.enforce_separation_of_duties
+    )
+
+    approval.status = req.decision
+    approval.decided_by = actor.actor_id
+    approval.decision_note = req.note
+    approval.decided_at = datetime.now(UTC)
+
+    patch = (
+        await db.execute(select(RemediationPatch).where(RemediationPatch.id == approval.target_id))
+    ).scalar_one_or_none()
+    if patch is not None:
+        patch.status = "approved" if req.decision == "approved" else "rejected"
+
+    await append_audit_event(
+        db,
+        tenant_id=approval.tenant_id,
+        event_type=f"approval.{req.decision}",
+        actor_id=actor.actor_id,
+        payload={"approval_id": approval.id, "target_id": approval.target_id},
+    )
+    await db.commit()
+    return {"id": approval.id, "status": approval.status, "decided_by": approval.decided_by}
+
+
+@router.get("/compliance/posture")
+async def compliance_posture(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    await _require_tenant(db, tenant_id)
+    drifts = list(
+        (await db.execute(select(DriftFinding).where(DriftFinding.tenant_id == tenant_id)))
+        .scalars()
+        .all()
+    )
+    return compute_compliance_posture(drifts)
+
+
+@router.post("/compliance/evidence-bundle")
+async def evidence_bundle(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    tenant = await _require_tenant(db, tenant_id)
+    drifts = list(
+        (await db.execute(select(DriftFinding).where(DriftFinding.tenant_id == tenant_id)))
+        .scalars()
+        .all()
+    )
+    posture = compute_compliance_posture(drifts)
+    snap = (
+        await db.execute(
+            select(GraphSnapshot)
+            .where(GraphSnapshot.tenant_id == tenant_id)
+            .order_by(GraphSnapshot.captured_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    graph_digest = (
+        snap.sha256_digest if snap else (await capture_snapshot(db, tenant_id)).sha256_digest
+    )
+    audit = await verify_audit_chain(db)
+    await db.commit()
+    return compile_signed_evidence_bundle(
+        tenant_slug=tenant.slug,
+        posture=posture,
+        graph_digest=graph_digest,
+        audit_head_hash=audit["head_hash"],
+        signing_secret=settings.auth_secret_key,
+    )
+
+
+@router.post("/compliance/evidence-bundle/verify")
+async def verify_bundle(
+    req: BundleVerifyRequest,
+    settings: Settings = Depends(get_settings),
+) -> dict[str, bool]:
+    return {"valid": verify_signed_evidence_bundle(req.bundle, settings.auth_secret_key)}
+
+
+@router.get("/connectors")
+async def connectors(settings: Settings = Depends(get_settings)) -> list[dict[str, Any]]:
+    return list_connectors(settings)
+
+
+@router.get("/audit/events")
+async def list_audit_events(
+    tenant_id: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    stmt = select(AuditEvent).order_by(AuditEvent.seq.desc()).limit(100)
+    if tenant_id:
+        stmt = stmt.where(AuditEvent.tenant_id == tenant_id)
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "seq": e.seq,
+            "tenant_id": e.tenant_id,
+            "event_type": e.event_type,
+            "actor_id": e.actor_id,
+            "payload": e.payload,
+            "prev_hash": e.prev_hash,
+            "entry_hash": e.entry_hash,
+        }
+        for e in rows
+    ]
+
+
+@router.get("/audit/verify")
+async def audit_verify(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    return await verify_audit_chain(db)
+
+
+@router.post("/pii/redact")
+async def pii_redact(req: PiiRedactRequest) -> dict[str, Any]:
+    redacted, count = redact_pii_and_secrets(req.text)
+    return {"redacted_text": redacted, "redaction_count": count}

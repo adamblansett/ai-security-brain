@@ -1,0 +1,24 @@
+{
+  "name": "@adamblansett/ai-security-brain-mcp",
+  "version": "0.1.0",
+  "mcpName": "io.github.adamblansett/ai-security-brain-mcp",
+  "description": "Zero-dependency stdio MCP server exposing AegisBrain (AI IT Security Brain) graph queries, attack-path simulation, 5-agent investigations, dry-run patch synthesis, compliance blast radius, and SHA-256 audit verification.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "ai-security-brain-mcp": "bin/mcp.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "server.json",
+    "smithery.yaml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/mcp.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
