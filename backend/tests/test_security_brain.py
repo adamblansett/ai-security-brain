@@ -37,10 +37,21 @@ def test_production_security_fail_fast() -> None:
         app_env="production",
         auth_secret_key="x" * 40,
         vault_master_key="y" * 40,
+        webhook_signing_secret="z" * 32,
         auth_require_token=True,
         cors_origins="https://security.adamblansett.com",
     )
     validate_production_security(secure)
+
+    bad_webhook = Settings(
+        app_env="production",
+        auth_secret_key="x" * 40,
+        vault_master_key="y" * 40,
+        auth_require_token=True,
+        cors_origins="https://security.adamblansett.com",
+    )
+    with pytest.raises(RuntimeError, match="WEBHOOK_SIGNING_SECRET"):
+        validate_production_security(bad_webhook)
 
 
 def test_vault_roundtrip_and_tamper_detection() -> None:
@@ -199,3 +210,84 @@ async def test_audit_chain_detects_tampering(client: AsyncClient) -> None:
     broken = (await client.get("/api/v1/audit/verify")).json()
     assert broken["valid"] is False
     assert broken["broken_at_seq"] == 1
+
+
+async def test_connector_sync_and_hmac_webhooks(client: AsyncClient) -> None:
+    import hashlib
+    import hmac
+    import json
+
+    await client.post("/api/v1/seed/demo")
+    tenants = (await client.get("/api/v1/tenants")).json()
+    tenant_id = tenants[0]["id"]
+
+    # Mode A connector dry-run sync upserts normalized node + edge + audit event
+    sync_resp = await client.post(
+        "/api/v1/connectors/ai-soc-analyst/sync",
+        json={"tenant_id": tenant_id, "dry_run": True},
+    )
+    assert sync_resp.status_code == 200
+    assert sync_resp.json()["nodes_upserted"] == 1
+
+    # Invalid connector returns 400
+    bad_conn = await client.post(
+        "/api/v1/connectors/unknown-tool/sync",
+        json={"tenant_id": tenant_id, "dry_run": True},
+    )
+    assert bad_conn.status_code == 400
+
+    secret = "dev-only-webhook-secret-change-in-production"
+    am_payload = json.dumps(
+        {
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "HighPrivilegeEscalation",
+                        "severity": "critical",
+                        "instance": "prod-api-1",
+                    },
+                    "annotations": {"summary": "Burst IAM AssumeRole detected"},
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+    # Reject bad signature
+    am_bad = await client.post(
+        f"/api/v1/webhooks/alertmanager?tenant_id={tenant_id}",
+        content=am_payload,
+        headers={
+            "content-type": "application/json",
+            "x-webhook-signature-256": "sha256=deadbeef",
+        },
+    )
+    assert am_bad.status_code == 401
+
+    am_sig = "sha256=" + hmac.new(secret.encode("utf-8"), am_payload, hashlib.sha256).hexdigest()
+    am_ok = await client.post(
+        f"/api/v1/webhooks/alertmanager?tenant_id={tenant_id}",
+        content=am_payload,
+        headers={"content-type": "application/json", "x-webhook-signature-256": am_sig},
+    )
+    assert am_ok.status_code == 200
+    assert am_ok.json()["ingested_count"] == 1
+
+    gh_payload = json.dumps(
+        {
+            "action": "created",
+            "repository": {"full_name": "acme/payments"},
+            "alert": {"number": 42, "secret_type": "aws_access_key_id"},
+        }
+    ).encode("utf-8")
+    gh_sig = "sha256=" + hmac.new(secret.encode("utf-8"), gh_payload, hashlib.sha256).hexdigest()
+    gh_ok = await client.post(
+        f"/api/v1/webhooks/github?tenant_id={tenant_id}",
+        content=gh_payload,
+        headers={"content-type": "application/json", "x-hub-signature-256": gh_sig},
+    )
+    assert gh_ok.status_code == 200
+    assert gh_ok.json()["node_kind"] == "secret"
+
+    audit = (await client.get("/api/v1/audit/verify")).json()
+    assert audit["valid"] is True

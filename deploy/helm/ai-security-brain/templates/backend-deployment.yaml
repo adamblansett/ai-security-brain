@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-backend
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-backend
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-backend
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: backend
+          image: {{ .Values.backend.image }}
+          ports:
+            - containerPort: {{ .Values.backend.port }}
+          env:
+            - name: APP_ENV
+              value: production
+            - name: BRAIN_MODE
+              value: {{ .Values.brainMode | quote }}
+            - name: AUTH_REQUIRE_TOKEN
+              value: "true"
+            - name: LLM_PROVIDER
+              value: {{ .Values.llmProvider | quote }}
+            - name: LLM_ALLOW_CLOUD
+              value: {{ .Values.llmAllowCloud | quote }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.secrets.existingSecretName }}
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health/live
+              port: {{ .Values.backend.port }}
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health/ready
+              port: {{ .Values.backend.port }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources: {{- toYaml .Values.backend.resources | nindent 12 }}

@@ -1,0 +1,31 @@
+replicaCount: 1
+
+brainMode: hybrid
+llmProvider: ollama
+llmAllowCloud: false
+zeroEgressNetworkPolicy: true
+
+backend:
+  image: ghcr.io/adamblansett/ai-security-brain-backend:0.2.0
+  port: 8000
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+frontend:
+  image: ghcr.io/adamblansett/ai-security-brain-frontend:0.2.0
+  port: 8080
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+secrets:
+  existingSecretName: aegisbrain-secrets

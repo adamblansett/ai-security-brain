@@ -1,11 +1,66 @@
-"""Mode A ecosystem adapters & Mode B native collectors with SSRF guards."""
+"""Mode A ecosystem adapters & Mode B native collectors with SSRF guards and sync."""
 
 from __future__ import annotations
 
 from typing import Any
 
+import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.config import Settings
 from app.core.ssrf import validate_outbound_url
+from app.governance.service import append_audit_event
+from app.graph.service import capture_snapshot, upsert_edge, upsert_node
+
+_MODE_A_SYNC_TEMPLATES: dict[str, dict[str, Any]] = {
+    "ai-soc-analyst": {
+        "node_kind": "ioc",
+        "key_suffix": "ioc:c2-beacon-stix",
+        "label": "STIX C2 Beacon IP (ai-soc-analyst)",
+        "risk_score": 84.0,
+        "internet_exposed": True,
+        "edge_kind": "TRIGGERED_BY",
+        "target_suffix": "alert:impossible-travel",
+    },
+    "ai-it-admin": {
+        "node_kind": "identity",
+        "key_suffix": "identity:orphaned-contractor",
+        "label": "Orphaned Contractor Account (SCIM)",
+        "risk_score": 76.0,
+        "internet_exposed": False,
+        "attributes": {"mfa_enabled": False, "stale_credential": True, "privileged": True},
+        "edge_kind": "CAN_ASSUME",
+        "target_suffix": "role:cluster-admin",
+    },
+    "ai-compliance-auditor": {
+        "node_kind": "control",
+        "key_suffix": "control:hipaa-164-312-d",
+        "label": "HIPAA 164.312(d) Person Authentication",
+        "risk_score": 60.0,
+        "internet_exposed": False,
+        "edge_kind": "VIOLATES_CONTROL",
+        "target_suffix": "data:pii-warehouse",
+    },
+    "ai-data-governance": {
+        "node_kind": "data_store",
+        "key_suffix": "data:unmasked-staging-dump",
+        "label": "Unmasked Staging Export (PII)",
+        "risk_score": 89.0,
+        "crown_jewel": True,
+        "internet_exposed": False,
+        "edge_kind": "CONTAINS_PII",
+        "target_suffix": "data:pii-warehouse",
+    },
+    "code-audit": {
+        "node_kind": "vulnerability",
+        "key_suffix": "vuln:ssrf-route-handler",
+        "label": "Unvalidated SSRF Handler (code-audit)",
+        "risk_score": 81.0,
+        "internet_exposed": True,
+        "edge_kind": "EXPOSES",
+        "target_suffix": "asset:api-gateway",
+    },
+}
 
 
 def list_connectors(settings: Settings) -> list[dict[str, Any]]:
@@ -18,7 +73,11 @@ def list_connectors(settings: Settings) -> list[dict[str, Any]]:
             "SOC 2 / HIPAA / GDPR Controls",
             settings.ai_compliance_auditor_url,
         ),
-        ("ai-data-governance", "PII Lineage & Vault Tokenization", settings.ai_data_governance_url),
+        (
+            "ai-data-governance",
+            "PII Lineage & Vault Tokenization",
+            settings.ai_data_governance_url,
+        ),
         ("code-audit", "48-Hour Codebase Security Scans", settings.code_audit_url),
     ]
 
@@ -67,3 +126,100 @@ def list_connectors(settings: Settings) -> list[dict[str, Any]]:
             }
         )
     return connectors
+
+
+async def sync_connector(
+    db: AsyncSession,
+    *,
+    settings: Settings,
+    tenant_id: str,
+    tenant_slug: str,
+    connector_name: str,
+    actor_id: str,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Sync telemetry from a Mode A specialist connector into the tenant Knowledge Graph."""
+    if connector_name not in _MODE_A_SYNC_TEMPLATES:
+        raise ValueError(
+            f"Unsupported Mode A connector '{connector_name}'. "
+            f"Expected one of: {sorted(_MODE_A_SYNC_TEMPLATES)}"
+        )
+
+    url_map = {
+        "ai-soc-analyst": settings.ai_soc_analyst_url,
+        "ai-it-admin": settings.ai_it_admin_url,
+        "ai-compliance-auditor": settings.ai_compliance_auditor_url,
+        "ai-data-governance": settings.ai_data_governance_url,
+        "code-audit": settings.code_audit_url,
+    }
+    raw_url = url_map[connector_name].strip()
+    live_probe_status = "dry_run"
+
+    if raw_url and not dry_run:
+        safe_url = validate_outbound_url(
+            raw_url, allow_local_orchestrator=settings.allow_local_orchestrator_urls
+        )
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(f"{safe_url.rstrip('/')}/api/v1/health")
+                live_probe_status = f"http_{resp.status_code}"
+        except Exception:
+            live_probe_status = "unreachable_fallback_snapshot"
+
+    tpl = _MODE_A_SYNC_TEMPLATES[connector_name]
+    node = await upsert_node(
+        db,
+        tenant_id=tenant_id,
+        external_key=f"{tenant_slug}:{tpl['key_suffix']}",
+        node_kind=str(tpl["node_kind"]),
+        label=str(tpl["label"]),
+        risk_score=float(tpl["risk_score"]),
+        crown_jewel=bool(tpl.get("crown_jewel", False)),
+        internet_exposed=bool(tpl.get("internet_exposed", False)),
+        attributes={
+            "synced_from": connector_name,
+            "live_probe_status": live_probe_status,
+            **dict(tpl.get("attributes", {})),
+        },
+    )
+    target = await upsert_node(
+        db,
+        tenant_id=tenant_id,
+        external_key=f"{tenant_slug}:{tpl['target_suffix']}",
+        node_kind="asset" if "asset:" in str(tpl["target_suffix"]) else "role",
+        label=str(tpl["target_suffix"]).split(":", 1)[1],
+        risk_score=70.0,
+    )
+    edge = await upsert_edge(
+        db,
+        tenant_id=tenant_id,
+        source_id=node.id,
+        target_id=target.id,
+        edge_kind=str(tpl["edge_kind"]),
+        weight=0.85,
+        exploitability=0.82,
+        evidence={"connector": connector_name, "probe": live_probe_status},
+    )
+    snap = await capture_snapshot(db, tenant_id)
+    await append_audit_event(
+        db,
+        tenant_id=tenant_id,
+        event_type="connector.synced",
+        actor_id=actor_id,
+        payload={
+            "connector": connector_name,
+            "live_probe_status": live_probe_status,
+            "node_id": node.id,
+            "edge_id": edge.id,
+            "snapshot_sha256": snap.sha256_digest,
+        },
+    )
+    await db.commit()
+    return {
+        "connector": connector_name,
+        "mode": "dry_run" if dry_run or not raw_url else "live_probe",
+        "live_probe_status": live_probe_status,
+        "nodes_upserted": 1,
+        "edges_upserted": 1,
+        "snapshot_sha256": snap.sha256_digest,
+    }

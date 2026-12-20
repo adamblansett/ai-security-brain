@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
@@ -17,7 +17,7 @@ from app.compliance.service import (
     compute_compliance_posture,
     verify_signed_evidence_bundle,
 )
-from app.connectors.orchestrator import list_connectors
+from app.connectors.orchestrator import list_connectors, sync_connector
 from app.core.config import Settings, get_settings
 from app.core.security import (
     ActorContext,
@@ -50,6 +50,11 @@ from app.llm.pii import redact_pii_and_secrets
 from app.patches.synthesizer import synthesize_patch
 from app.seed.demo import seed_demo_data
 from app.simulation.engine import simulate_attack_paths
+from app.webhooks.handler import (
+    ingest_alertmanager_webhook,
+    ingest_github_security_webhook,
+    verify_hmac_sha256,
+)
 
 router = APIRouter()
 
@@ -128,6 +133,11 @@ class PiiRedactRequest(BaseModel):
 
 class BundleVerifyRequest(BaseModel):
     bundle: dict[str, Any]
+
+
+class ConnectorSyncRequest(BaseModel):
+    tenant_id: str
+    dry_run: bool = False
 
 
 async def _require_tenant(db: AsyncSession, tenant_id: str) -> Tenant:
@@ -936,6 +946,67 @@ async def verify_bundle(
 @router.get("/connectors")
 async def connectors(settings: Settings = Depends(get_settings)) -> list[dict[str, Any]]:
     return list_connectors(settings)
+
+
+@router.post("/connectors/{connector_name}/sync")
+async def connector_sync(
+    connector_name: str,
+    req: ConnectorSyncRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    tenant = await _require_tenant(db, req.tenant_id)
+    try:
+        return await sync_connector(
+            db,
+            settings=settings,
+            tenant_id=tenant.id,
+            tenant_slug=tenant.slug,
+            connector_name=connector_name,
+            actor_id=actor.actor_id,
+            dry_run=req.dry_run,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/webhooks/alertmanager")
+async def webhook_alertmanager(
+    request: Request,
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    raw_body = await request.body()
+    sig = request.headers.get("x-webhook-signature-256", "")
+    if not verify_hmac_sha256(raw_body, sig, settings.webhook_signing_secret):
+        raise HTTPException(status_code=401, detail="Invalid webhook HMAC-SHA256 signature")
+    tenant = await _require_tenant(db, tenant_id)
+    payload = await request.json()
+    return await ingest_alertmanager_webhook(
+        db, tenant_id=tenant.id, tenant_slug=tenant.slug, payload=payload
+    )
+
+
+@router.post("/webhooks/github")
+async def webhook_github(
+    request: Request,
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    raw_body = await request.body()
+    sig = request.headers.get("x-hub-signature-256", "")
+    if not verify_hmac_sha256(raw_body, sig, settings.webhook_signing_secret):
+        raise HTTPException(status_code=401, detail="Invalid GitHub HMAC-SHA256 signature")
+    tenant = await _require_tenant(db, tenant_id)
+    payload = await request.json()
+    return await ingest_github_security_webhook(
+        db, tenant_id=tenant.id, tenant_slug=tenant.slug, payload=payload
+    )
 
 
 @router.get("/audit/events")

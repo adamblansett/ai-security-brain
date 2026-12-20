@@ -1,0 +1,42 @@
+name: Publish MCP Package to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-npm:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Run MCP unit tests
+        run: node --test test/mcp.test.mjs
+      - name: Publish to npm (Trusted Publishing or NPM_TOKEN)
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          PKG_NAME=$(node -p "require('./package.json').name")
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          FOUND=$(npm view "${PKG_NAME}@${PKG_VERSION}" version --registry=https://registry.npmjs.org 2>/dev/null || true)
+          if [ "$FOUND" = "$PKG_VERSION" ]; then
+            echo "${PKG_NAME}@${PKG_VERSION} already published to npm."
+          elif [ -n "${NPM_TOKEN:-}" ]; then
+            TMP_NPMRC=$(mktemp)
+            chmod 600 "$TMP_NPMRC"
+            trap 'rm -f "$TMP_NPMRC"' EXIT
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$TMP_NPMRC"
+            NPM_CONFIG_USERCONFIG="$TMP_NPMRC" npm publish --access public --provenance --registry=https://registry.npmjs.org
+          else
+            npm publish --access public --provenance --registry=https://registry.npmjs.org
+          fi

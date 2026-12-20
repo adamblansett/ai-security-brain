@@ -14,6 +14,7 @@ LLMProvider = Literal["mock", "ollama", "gemini"]
 _INSECURE_DEFAULTS = {
     "dev-only-change-me-32-bytes-minimum-secret",
     "dev-only-vault-master-key-change-in-production",
+    "dev-only-webhook-secret-change-in-production",
     "changeme",
     "secret",
     "",
@@ -26,7 +27,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     app_name: str = "AegisBrain — AI IT Security Brain"
-    app_version: str = "0.1.0"
+    app_version: str = "0.2.0"
     app_env: AppEnv = "development"
     brain_mode: BrainMode = "hybrid"
 
@@ -34,6 +35,7 @@ class Settings(BaseSettings):
     auth_secret_key: str = "dev-only-change-me-32-bytes-minimum-secret"
     auth_require_token: bool = False
     vault_master_key: str = "dev-only-vault-master-key-change-in-production"
+    webhook_signing_secret: str = "dev-only-webhook-secret-change-in-production"
     enforce_separation_of_duties: bool = True
     cors_origins: str = "http://localhost:3000,http://localhost:5173"
     rate_limit_requests_per_minute: int = 180
@@ -68,6 +70,13 @@ def validate_production_security(settings: Settings) -> None:
         errors.append("AUTH_SECRET_KEY must be set to a unique value >= 32 chars in production.")
     if settings.vault_master_key in _INSECURE_DEFAULTS or len(settings.vault_master_key) < 32:
         errors.append("VAULT_MASTER_KEY must be set to a unique value >= 32 chars in production.")
+    if (
+        settings.webhook_signing_secret in _INSECURE_DEFAULTS
+        or len(settings.webhook_signing_secret) < 24
+    ):
+        errors.append(
+            "WEBHOOK_SIGNING_SECRET must be set to a unique value >= 24 chars in production."
+        )
     if "*" in settings.cors_origin_list():
         errors.append("CORS_ORIGINS must not contain wildcard '*' in production.")
     if not settings.auth_require_token:

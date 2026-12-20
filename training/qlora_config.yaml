@@ -1,0 +1,41 @@
+# 4-bit NF4 QLoRA Training Config — AegisBrain Security Specialist Adapters
+# Targets single 16 GB (7B) or 24 GB (14B) consumer/workstation GPUs via Ollama/vLLM.
+
+model_presets:
+  fast_16gb_vram:
+    base_model: Qwen/Qwen2.5-7B-Instruct
+    max_seq_length: 4096
+    load_in_4bit: true
+    quant_type: nf4
+    bnb_4bit_compute_dtype: bfloat16
+  accuracy_24gb_vram:
+    base_model: Qwen/Qwen2.5-14B-Instruct
+    max_seq_length: 4096
+    load_in_4bit: true
+    quant_type: nf4
+    bnb_4bit_compute_dtype: bfloat16
+
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+
+training:
+  dataset_path: ./output/security_brain_sft.jsonl
+  output_dir: ./output/aegisbrain-lora-v0.2
+  num_train_epochs: 3
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 8
+  learning_rate: 2.0e-4
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  fp16: false
+  bf16: true
