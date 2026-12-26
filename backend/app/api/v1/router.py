@@ -17,7 +17,12 @@ from app.compliance.service import (
     compute_compliance_posture,
     verify_signed_evidence_bundle,
 )
-from app.connectors.orchestrator import list_connectors, sync_connector
+from app.connectors.orchestrator import (
+    list_connector_credentials,
+    list_connectors,
+    sync_connector,
+    upsert_connector_credential,
+)
 from app.core.config import Settings, get_settings
 from app.core.security import (
     ActorContext,
@@ -36,7 +41,7 @@ from app.db.models import (
     RemediationPatch,
     Tenant,
 )
-from app.db.session import get_db
+from app.db.session import get_db, set_rls_tenant_context
 from app.drift.scanner import evaluate_graph_drift
 from app.governance.service import append_audit_event, verify_audit_chain
 from app.graph.service import (
@@ -46,10 +51,11 @@ from app.graph.service import (
     upsert_edge,
     upsert_node,
 )
+from app.ingestion.parsers import ingest_cloud_iam_snapshot, ingest_sarif_report
 from app.llm.pii import redact_pii_and_secrets
 from app.patches.synthesizer import synthesize_patch
 from app.seed.demo import seed_demo_data
-from app.simulation.engine import simulate_attack_paths
+from app.simulation.engine import simulate_attack_paths, simulate_what_if_remediation
 from app.webhooks.handler import (
     ingest_alertmanager_webhook,
     ingest_github_security_webhook,
@@ -101,6 +107,27 @@ class SimulateRequest(BaseModel):
     limit: int = 10
 
 
+class WhatIfSimulateRequest(BaseModel):
+    tenant_id: str
+    remove_edge_ids: list[str] = Field(default_factory=list)
+    harden_node_ids: list[str] = Field(default_factory=list)
+    entry_node_id: str | None = None
+    max_hops: int = 6
+    limit: int = 10
+
+
+class SarifIngestRequest(BaseModel):
+    tenant_id: str
+    repo_name: str | None = None
+    target_external_key: str | None = None
+    sarif: dict[str, Any]
+
+
+class CloudIamIngestRequest(BaseModel):
+    tenant_id: str
+    snapshot: dict[str, Any]
+
+
 class InvestigationRequest(BaseModel):
     tenant_id: str
     title: str = Field(min_length=3, max_length=240)
@@ -140,11 +167,18 @@ class ConnectorSyncRequest(BaseModel):
     dry_run: bool = False
 
 
+class ConnectorCredentialRequest(BaseModel):
+    tenant_id: str
+    api_token: str = Field(min_length=8, max_length=512)
+    endpoint_url: str | None = None
+
+
 async def _require_tenant(db: AsyncSession, tenant_id: str) -> Tenant:
     res = await db.execute(select(Tenant).where(Tenant.id == tenant_id))
     tenant = res.scalar_one_or_none()
     if tenant is None:
         raise HTTPException(status_code=404, detail=f"Tenant not found: {tenant_id}")
+    await set_rls_tenant_context(db, tenant.id)
     return tenant
 
 
@@ -506,6 +540,25 @@ async def run_simulation(
         )
     await db.commit()
     return sim
+
+
+@router.post("/attack-paths/what-if")
+async def run_what_if_simulation(
+    req: WhatIfSimulateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Counterfactual What-If simulation quantifying blast-radius drop for proposed mitigations."""
+    await _require_tenant(db, req.tenant_id)
+    nodes, edges = await get_tenant_graph(db, req.tenant_id)
+    return simulate_what_if_remediation(
+        nodes,
+        edges,
+        remove_edge_ids=req.remove_edge_ids,
+        harden_node_ids=req.harden_node_ids,
+        entry_node_id=req.entry_node_id,
+        max_hops=req.max_hops,
+        limit=req.limit,
+    )
 
 
 @router.get("/attack-paths")
@@ -948,6 +1001,41 @@ async def connectors(settings: Settings = Depends(get_settings)) -> list[dict[st
     return list_connectors(settings)
 
 
+@router.get("/connectors/credentials")
+async def get_connector_credentials(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    _actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> list[dict[str, Any]]:
+    await _require_tenant(db, tenant_id)
+    return await list_connector_credentials(db, tenant_id)
+
+
+@router.post("/connectors/{connector_name}/credentials", status_code=201)
+async def save_connector_credential(
+    connector_name: str,
+    req: ConnectorCredentialRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    actor: ActorContext = Depends(require_roles("sec_approver", "msp_admin", "platform_admin")),
+) -> dict[str, Any]:
+    tenant = await _require_tenant(db, req.tenant_id)
+    try:
+        return await upsert_connector_credential(
+            db,
+            settings=settings,
+            tenant_id=tenant.id,
+            connector_name=connector_name,
+            api_token=req.api_token,
+            endpoint_url=req.endpoint_url,
+            actor_id=actor.actor_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/connectors/{connector_name}/sync")
 async def connector_sync(
     connector_name: str,
@@ -968,6 +1056,50 @@ async def connector_sync(
             connector_name=connector_name,
             actor_id=actor.actor_id,
             dry_run=req.dry_run,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/ingest/sarif")
+async def ingest_sarif(
+    req: SarifIngestRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    tenant = await _require_tenant(db, req.tenant_id)
+    try:
+        return await ingest_sarif_report(
+            db,
+            tenant_id=tenant.id,
+            tenant_slug=tenant.slug,
+            sarif_payload=req.sarif,
+            repo_name=req.repo_name,
+            target_external_key=req.target_external_key,
+            actor_id=actor.actor_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/ingest/cloud-iam")
+async def ingest_cloud_iam(
+    req: CloudIamIngestRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    tenant = await _require_tenant(db, req.tenant_id)
+    try:
+        return await ingest_cloud_iam_snapshot(
+            db,
+            tenant_id=tenant.id,
+            tenant_slug=tenant.slug,
+            iam_payload=req.snapshot,
+            actor_id=actor.actor_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

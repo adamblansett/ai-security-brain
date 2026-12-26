@@ -1,5 +1,12 @@
+import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 import { callBrainApi } from "./client.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PKG = JSON.parse(fs.readFileSync(path.join(__dirname, "../package.json"), "utf8"));
+export const SERVER_VERSION = PKG.version;
 
 export const TOOLS = [
   {
@@ -26,6 +33,36 @@ export const TOOLS = [
         max_hops: { type: "number" },
       },
       required: ["tenant_id"],
+    },
+  },
+  {
+    name: "simulate_choke_point_mitigation",
+    description:
+      "Run counterfactual What-If simulation quantifying exact before-vs-after blast-radius drop if specific edges or nodes are remediated.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tenant_id: { type: "string" },
+        remove_edge_ids: { type: "array", items: { type: "string" } },
+        harden_node_ids: { type: "array", items: { type: "string" } },
+        max_hops: { type: "number" },
+      },
+      required: ["tenant_id"],
+    },
+  },
+  {
+    name: "ingest_sarif_findings",
+    description:
+      "Ingest a SARIF 2.1.0 report (Trivy, Semgrep, CodeQL, Gitleaks, vibe-audit) into the tenant Security Knowledge Graph.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tenant_id: { type: "string" },
+        repo_name: { type: "string" },
+        target_external_key: { type: "string" },
+        sarif: { type: "object" },
+      },
+      required: ["tenant_id", "sarif"],
     },
   },
   {
@@ -86,6 +123,26 @@ export async function handleToolCall(name, args = {}, caller = callBrainApi) {
           max_hops: args.max_hops || 6,
         },
       });
+    case "simulate_choke_point_mitigation":
+      return caller("/api/v1/attack-paths/what-if", {
+        method: "POST",
+        body: {
+          tenant_id: args.tenant_id,
+          remove_edge_ids: args.remove_edge_ids || [],
+          harden_node_ids: args.harden_node_ids || [],
+          max_hops: args.max_hops || 6,
+        },
+      });
+    case "ingest_sarif_findings":
+      return caller("/api/v1/ingest/sarif", {
+        method: "POST",
+        body: {
+          tenant_id: args.tenant_id,
+          repo_name: args.repo_name,
+          target_external_key: args.target_external_key,
+          sarif: args.sarif,
+        },
+      });
     case "investigate_incident":
       return caller("/api/v1/investigations/run", {
         method: "POST",
@@ -135,7 +192,7 @@ export function createServer() {
               result: {
                 protocolVersion: "2024-11-05",
                 capabilities: { tools: {} },
-                serverInfo: { name: "ai-security-brain-mcp", version: "0.1.0" },
+                serverInfo: { name: "ai-security-brain-mcp", version: SERVER_VERSION },
               },
             });
           } else if (msg.method === "tools/list") {
@@ -159,3 +216,4 @@ export function createServer() {
     },
   };
 }
+

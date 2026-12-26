@@ -7,14 +7,14 @@ Fuse fragmented IT, SOC, cloud, identity, code, and compliance signals into a si
 ```mermaid
 flowchart LR
     subgraph Ingest["Ingestion Layer"]
-        A["Mode A: ai-soc-analyst / ai-it-admin / ai-compliance-auditor / ai-data-governance / code-audit"]
-        B["Mode B: Native Cloud IAM, SCIM, GitHub/CI, TLS, Alertmanager"]
-        C["MCP Sensor Mesh"]
+        A["Mode A: Vault-Authenticated Adapters (ai-soc-analyst, ai-it-admin, ai-compliance-auditor, ai-data-governance, code-audit)"]
+        B["Mode B: Native SARIF 2.1.0, Cloud IAM Snapshots, GitHub/CI & Alertmanager Webhooks"]
+        C["8-Tool MCP Sensor Mesh"]
     end
 
     subgraph Core["PostgreSQL 16 + pgvector Core"]
         G["Knowledge Graph (11 node kinds, 8 edge kinds)"]
-        S["Deterministic Dijkstra Attack-Path & Choke-Point Solver"]
+        S["Deterministic Dijkstra Attack-Path, Choke-Point & What-If Solver"]
         AG["5-Agent Grounded Investigation Pipeline"]
         D["Drift Brain & Dry-Run Patch Synthesizer"]
     end
@@ -31,7 +31,7 @@ flowchart LR
     G --> D --> H
 ```
 
-## Persistence Schema (10 Tenant-Scoped Tables)
+## Persistence Schema (11 Tenant-Scoped Tables)
 
 1. `tenants` — Edition (`enterprise_vpc`, `msp_vciso`, `startup_saas`), optional `parent_msp_id`, and `llm_egress_policy` (`zero_egress`, `redacted_cloud`, `hybrid`).
 2. `graph_nodes` — Canonical security entities with `risk_score`, `crown_jewel`, JSON attributes, and semantic embedding vector.
@@ -43,10 +43,11 @@ flowchart LR
 8. `remediation_patches` — Staged dry-run `terraform_hcl`, `scim_bulk`, `github_pr`, and `waf_rule` diffs with rollback plans and SHA-256 content digests.
 9. `approval_requests` — HTTP `409`-enforced HITL approval queue supporting Separation of Duties.
 10. `audit_events` — Append-only SHA-256 hash-chained log (`entry_hash = sha256(prev_hash + canonical_payload)`).
+11. `connector_credentials` — Per-tenant PBKDF2 + SHA256-CTR + HMAC-SHA256 vaulted connector tokens and endpoints protected by `FORCE ROW LEVEL SECURITY`.
 
 ## Production Security Invariants
 
-1. **PostgreSQL Row-Level Security ready:** Every table includes `tenant_id` indexed for strict tenant scoping; queries always filter by resolved tenant.
+1. **PostgreSQL Row-Level Security enforced:** Every tenant-scoped table has `FORCE ROW LEVEL SECURITY` (`0002_postgres_rls`, `0003_connector_credentials`) and binds session-local `app.current_tenant_id` via `set_rls_tenant_context()`.
 2. **Fail-fast production config:** `validate_production_security()` rejects weak/default `AUTH_SECRET_KEY`, `VAULT_MASTER_KEY`, or wildcard `*` CORS in `APP_ENV=production`.
 3. **Zero blind shell execution:** No `subprocess` execution exists inside `backend/app/`; generated patches are verified statically for dangerous patterns (`rm -rf`, `curl | bash`, `0.0.0.0/0`, `DROP DATABASE`, etc.).
 4. **Pure-stdlib authenticated credential vault:** Derives separate encryption and MAC keys with PBKDF2-HMAC-SHA256, encrypts via SHA-256 CTR stream, and authenticates with HMAC-SHA256 (`hmac.compare_digest`).
