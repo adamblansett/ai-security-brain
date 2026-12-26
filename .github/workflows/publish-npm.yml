@@ -48,10 +48,4 @@ jobs:
             exit 0
           fi
 
-          ANY_VERSION=$(npm view "${PKG_NAME}" version --registry=https://registry.npmjs.org 2>/dev/null || true)
-          if [ -z "$ANY_VERSION" ]; then
-            echo "::notice::${PKG_NAME} is not yet published on npm and NPM_TOKEN is unset. Run one-time 'npm login && cd mcp && npm publish --access public' then link GitHub Actions Trusted Publishing on npmjs.com."
-            exit 0
-          fi
-
           npm publish --access public --provenance --registry=https://registry.npmjs.org
