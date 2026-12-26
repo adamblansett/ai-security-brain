@@ -302,6 +302,22 @@ export default function App() {
   const [auditEvents, setAuditEvents] = useState<AuditEventItem[]>([]);
   const [auditVerifyMsg, setAuditVerifyMsg] = useState<string>("");
   const [statusMsg, setStatusMsg] = useState<string>("");
+  const [sseConnected, setSseConnected] = useState<boolean>(false);
+  const [liveEvents, setLiveEvents] = useState<Array<{ event: string; timestamp: string }>>([]);
+  const [policies, setPolicies] = useState<
+    Array<{ id: string; rule_id: string; severity: string; title: string; match_kind: string }>
+  >([]);
+  const [policyRuleId, setPolicyRuleId] = useState("CUSTOM-CROWN-001");
+  const [policyTitle, setPolicyTitle] = useState("Crown-jewel store risk >= 90");
+  const [policyMatchKind, setPolicyMatchKind] = useState("data_store");
+  const [policyCondition, setPolicyCondition] = useState('{"crown_jewel": true, "min_risk_score": 90}');
+  const [sarifExportJson, setSarifExportJson] = useState("");
+  const [alertChannels, setAlertChannels] = useState<
+    Array<{ id: string; name: string; channel_type: string; min_severity: string }>
+  >([]);
+  const [alertName, setAlertName] = useState("secops-slack");
+  const [alertType, setAlertType] = useState("slack");
+  const [alertWebhookUrl, setAlertWebhookUrl] = useState("https://hooks.slack.com/services/T000/B000/XXXX");
 
   const loadTenants = useCallback(async () => {
     const [tRes, rRes, cRes] = await Promise.all([
@@ -325,7 +341,7 @@ export default function App() {
 
   const loadTenantData = useCallback(async (tid: string) => {
     if (!tid) return;
-    const [ov, gr, inv, dr, pt, co, ap, au, cr] = await Promise.all([
+    const [ov, gr, inv, dr, pt, co, ap, au, cr, po, ac] = await Promise.all([
       fetch(`/api/v1/overview?tenant_id=${tid}`).then((r) => (r.ok ? r.json() : null)),
       fetch(`/api/v1/graph?tenant_id=${tid}`).then((r) => (r.ok ? r.json() : { nodes: [], edges: [] })),
       fetch(`/api/v1/investigations?tenant_id=${tid}`).then((r) => (r.ok ? r.json() : [])),
@@ -335,6 +351,8 @@ export default function App() {
       fetch(`/api/v1/approvals?tenant_id=${tid}`).then((r) => (r.ok ? r.json() : [])),
       fetch(`/api/v1/audit/events?tenant_id=${tid}`).then((r) => (r.ok ? r.json() : [])),
       fetch(`/api/v1/connectors/credentials?tenant_id=${tid}`).then((r) => (r.ok ? r.json() : [])),
+      fetch(`/api/v1/policies?tenant_id=${tid}`).then((r) => (r.ok ? r.json() : [])),
+      fetch(`/api/v1/alerts/channels?tenant_id=${tid}`).then((r) => (r.ok ? r.json() : [])),
     ]);
     setOverview(ov);
     setNodes(gr.nodes || []);
@@ -346,6 +364,8 @@ export default function App() {
     setApprovals(ap);
     setAuditEvents(au);
     setCredentials(Array.isArray(cr) ? cr : []);
+    setPolicies(Array.isArray(po) ? po : []);
+    setAlertChannels(Array.isArray(ac) ? ac : []);
   }, []);
 
   useEffect(() => {
@@ -355,6 +375,125 @@ export default function App() {
   useEffect(() => {
     if (selectedTenantId) void loadTenantData(selectedTenantId);
   }, [selectedTenantId, loadTenantData]);
+
+  useEffect(() => {
+    if (!selectedTenantId || typeof EventSource === "undefined") {
+      setSseConnected(false);
+      return;
+    }
+    const es = new EventSource(`/api/v1/events/stream?tenant_id=${encodeURIComponent(selectedTenantId)}`);
+    es.addEventListener("stream.connected", () => setSseConnected(true));
+    const track = (evtType: string) => (ev: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(ev.data);
+        setLiveEvents((prev) => [{ event: evtType, timestamp: parsed.timestamp || "" }, ...prev].slice(0, 8));
+      } catch {
+        setLiveEvents((prev) => [{ event: evtType, timestamp: new Date().toISOString() }, ...prev].slice(0, 8));
+      }
+    };
+    ["drift.scanned", "ingest.sarif", "ingest.cloud_iam", "collector.pulled", "alert.dispatched", "policy.created"].forEach(
+      (name) => es.addEventListener(name, track(name))
+    );
+    es.onerror = () => setSseConnected(false);
+    return () => {
+      es.close();
+      setSseConnected(false);
+    };
+  }, [selectedTenantId]);
+
+  const handlePullCollector = async (provider: "github" | "aws_iam" | "okta_scim") => {
+    if (!selectedTenantId) return;
+    const res = await fetch(`/api/v1/collectors/${provider}/pull`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tenant_id: selectedTenantId, repo_full_name: ingestRepo, dry_run: true }),
+    });
+    const data = await res.json();
+    setStatusMsg(
+      res.ok
+        ? `Pulled ${provider} (${data.mode}): ${data.nodes_upserted ?? 0} nodes, ${data.edges_upserted ?? 0} edges.`
+        : `Collector pull error: ${data.detail || res.status}`
+    );
+    if (res.ok) await refreshAll();
+  };
+
+  const handleCreatePolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedTenantId) return;
+    let cond: Record<string, unknown>;
+    try {
+      cond = JSON.parse(policyCondition);
+    } catch {
+      setStatusMsg("Policy condition must be valid JSON.");
+      return;
+    }
+    const res = await fetch("/api/v1/policies", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tenant_id: selectedTenantId,
+        rule_id: policyRuleId.trim(),
+        severity: "critical",
+        title: policyTitle.trim(),
+        target_type: "node",
+        match_kind: policyMatchKind,
+        condition: cond,
+        control_codes: ["SOC2:CC6.1", "HIPAA:164.312(a)(1)"],
+      }),
+    });
+    const data = await res.json();
+    setStatusMsg(res.ok ? `Created custom policy ${data.rule_id}.` : `Policy error: ${data.detail || res.status}`);
+    if (res.ok) await refreshAll();
+  };
+
+  const handleExportSarif = async () => {
+    if (!selectedTenantId) return;
+    const res = await fetch(`/api/v1/export/sarif?tenant_id=${selectedTenantId}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    setSarifExportJson(JSON.stringify(data, null, 2));
+    setStatusMsg(`Exported SARIF 2.1.0 report with ${data.runs?.[0]?.results?.length ?? 0} result(s).`);
+  };
+
+  const handleCreateAlertChannel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedTenantId) return;
+    const res = await fetch("/api/v1/alerts/channels", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-dev-actor": reviewerActor,
+        "x-dev-role": "sec_approver",
+      },
+      body: JSON.stringify({
+        tenant_id: selectedTenantId,
+        name: alertName.trim(),
+        channel_type: alertType,
+        webhook_url: alertWebhookUrl.trim(),
+        min_severity: "high",
+      }),
+    });
+    const data = await res.json();
+    setStatusMsg(res.ok ? `Configured ${data.channel_type} alert channel "${data.name}".` : `Alert error: ${data.detail || res.status}`);
+    if (res.ok) await refreshAll();
+  };
+
+  const handleTestAlertDispatch = async () => {
+    if (!selectedTenantId) return;
+    const res = await fetch("/api/v1/alerts/dispatch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tenant_id: selectedTenantId,
+        title: "AegisBrain Test Choke-Point Alert",
+        severity: "critical",
+        summary: "Dry-run alert verification from Control Plane v0.4.0.",
+        dry_run: true,
+      }),
+    });
+    const data = await res.json();
+    setStatusMsg(res.ok ? `Dispatched dry-run alert to ${data.delivered_count} channel(s).` : `Dispatch failed: ${res.status}`);
+  };
 
   const refreshAll = async () => {
     await loadTenants();
@@ -646,12 +785,21 @@ export default function App() {
             <div>
               <h1 className="text-lg font-bold tracking-tight text-white">AegisBrain</h1>
               <p className="text-xs text-slate-400">
-                AI IT Security Brain v0.3.0 · Knowledge Graph · What-If Attack-Path Control Plane
+                AI IT Security Brain v0.4.0 · Knowledge Graph · Live SSE · Policy-as-Code Control Plane
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            <span
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+                sseConnected
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                  : "border-slate-700 bg-slate-900 text-slate-400"
+              }`}
+            >
+              {sseConnected ? "SSE Live" : "SSE Standby"}
+            </span>
             {tenants.length > 0 && (
               <select
                 aria-label="Active workspace tenant"
@@ -835,7 +983,7 @@ export default function App() {
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <div className="flex flex-col gap-1">
                       <label htmlFor="cred-connector" className="text-[11px] text-slate-400">
-                        Connector
+                        Connector / Pull Collector
                       </label>
                       <select
                         id="cred-connector"
@@ -849,6 +997,9 @@ export default function App() {
                         <option value="ai-compliance-auditor">ai-compliance-auditor</option>
                         <option value="ai-data-governance">ai-data-governance</option>
                         <option value="code-audit">code-audit</option>
+                        <option value="github-collector">github-collector</option>
+                        <option value="aws-iam-collector">aws-iam-collector</option>
+                        <option value="okta-scim-collector">okta-scim-collector</option>
                       </select>
                     </div>
                     <div className="flex flex-col gap-1">
@@ -893,6 +1044,42 @@ export default function App() {
                     </button>
                   </div>
                 </form>
+
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-2 text-xs">
+                  <h3 className="font-semibold text-slate-200">Read-Only Pull Collectors</h3>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handlePullCollector("github")}
+                      className="rounded border border-cyan-700/60 bg-cyan-950/40 px-2.5 py-1 font-semibold text-cyan-300 hover:bg-cyan-900/50"
+                    >
+                      Pull GitHub Security
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handlePullCollector("aws_iam")}
+                      className="rounded border border-cyan-700/60 bg-cyan-950/40 px-2.5 py-1 font-semibold text-cyan-300 hover:bg-cyan-900/50"
+                    >
+                      Pull AWS IAM/S3
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handlePullCollector("okta_scim")}
+                      className="rounded border border-cyan-700/60 bg-cyan-950/40 px-2.5 py-1 font-semibold text-cyan-300 hover:bg-cyan-900/50"
+                    >
+                      Pull Okta SCIM 2.0
+                    </button>
+                  </div>
+                  {liveEvents.length > 0 && (
+                    <div className="pt-2 border-t border-slate-800/80 space-y-1 font-mono text-[11px] text-emerald-300">
+                      {liveEvents.slice(0, 3).map((ev, i) => (
+                        <p key={`${ev.event}-${i}`}>
+                          ● {ev.event} · {ev.timestamp.slice(11, 19)}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -1061,17 +1248,108 @@ export default function App() {
 
         {activeTab === "drift" && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-white">Continuous Posture &amp; Drift Findings</h2>
-              <button
-                type="button"
-                onClick={handleDriftScan}
-                className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
-              >
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                Run Drift Scan
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleExportSarif()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-cyan-700 bg-cyan-950/40 px-3 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-900/50"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  Export SARIF 2.1.0
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDriftScan}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Run Drift Scan
+                </button>
+              </div>
             </div>
+
+            {sarifExportJson && (
+              <pre className="max-h-60 overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
+                {sarifExportJson}
+              </pre>
+            )}
+
+            <form
+              onSubmit={(e) => void handleCreatePolicy(e)}
+              aria-labelledby="custom-policy-heading"
+              className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3 text-xs"
+            >
+              <div className="flex items-center justify-between">
+                <h3 id="custom-policy-heading" className="text-sm font-semibold text-white">
+                  Policy-as-Code Custom Drift Rules ({policies.length} active)
+                </h3>
+              </div>
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="policy-rule-id" className="text-slate-300">Rule ID</label>
+                  <input
+                    id="policy-rule-id"
+                    name="rule_id"
+                    type="text"
+                    required
+                    value={policyRuleId}
+                    onChange={(e) => setPolicyRuleId(e.target.value)}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="policy-kind" className="text-slate-300">Target Node Kind</label>
+                  <select
+                    id="policy-kind"
+                    name="match_kind"
+                    value={policyMatchKind}
+                    onChange={(e) => setPolicyMatchKind(e.target.value)}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  >
+                    <option value="data_store">data_store</option>
+                    <option value="identity">identity</option>
+                    <option value="role">role</option>
+                    <option value="cloud_resource">cloud_resource</option>
+                    <option value="secret">secret</option>
+                    <option value="asset">asset</option>
+                  </select>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="policy-title" className="text-slate-300">Rule Title</label>
+                  <input
+                    id="policy-title"
+                    name="title"
+                    type="text"
+                    required
+                    value={policyTitle}
+                    onChange={(e) => setPolicyTitle(e.target.value)}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="flex-1 min-w-[220px] flex flex-col gap-1">
+                  <label htmlFor="policy-cond" className="text-slate-300">Condition JSON</label>
+                  <input
+                    id="policy-cond"
+                    name="condition"
+                    type="text"
+                    required
+                    value={policyCondition}
+                    onChange={(e) => setPolicyCondition(e.target.value)}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-emerald-300"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="rounded-md bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500"
+                >
+                  Save Policy Rule
+                </button>
+              </div>
+            </form>
 
             <form
               onSubmit={(e) => void handleNativeIngest(e)}
@@ -1315,6 +1593,72 @@ export default function App() {
                 </div>
               ))}
             </div>
+
+            <form
+              onSubmit={(e) => void handleCreateAlertChannel(e)}
+              aria-labelledby="alert-channels-heading"
+              className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-3 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 id="alert-channels-heading" className="text-sm font-semibold text-white">
+                  Outbound Alert Channels ({alertChannels.length} configured)
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => void handleTestAlertDispatch()}
+                  className="rounded-md border border-amber-700 bg-amber-950/40 px-2.5 py-1 font-semibold text-amber-300 hover:bg-amber-900/50"
+                >
+                  Test Alert Dispatch (Dry-Run)
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="alert-name" className="text-slate-300">Channel Name</label>
+                  <input
+                    id="alert-name"
+                    name="name"
+                    type="text"
+                    required
+                    value={alertName}
+                    onChange={(e) => setAlertName(e.target.value)}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="alert-type" className="text-slate-300">Provider</label>
+                  <select
+                    id="alert-type"
+                    name="channel_type"
+                    value={alertType}
+                    onChange={(e) => setAlertType(e.target.value)}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  >
+                    <option value="slack">slack</option>
+                    <option value="discord">discord</option>
+                    <option value="pagerduty">pagerduty</option>
+                    <option value="generic_webhook">generic_webhook</option>
+                  </select>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="alert-url" className="text-slate-300">Webhook URL</label>
+                  <input
+                    id="alert-url"
+                    name="webhook_url"
+                    type="url"
+                    required
+                    value={alertWebhookUrl}
+                    onChange={(e) => setAlertWebhookUrl(e.target.value)}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                className="rounded-md bg-cyan-600 px-3 py-1.5 font-semibold text-white hover:bg-cyan-500"
+              >
+                Save Alert Channel
+              </button>
+            </form>
 
             <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
               <h3 className="text-sm font-semibold text-white mb-2">Recent Hash-Chained Audit Events</h3>

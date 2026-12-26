@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4.0 — 2026-12-26
+
+### Added
+- **Real PostgreSQL 16 + `pgvector` HNSW & Live CI RLS Verification (`0004_pgvector_policies_alerts`, `tests/test_postgres_rls.py`, `.github/workflows/ci.yml`):** Adds `vector(64)` column + HNSW cosine index on `graph_nodes` for PostgreSQL, native `pgvector` cosine search in `semantic_search_nodes()` (with SQLite hybrid fallback), and a dedicated `postgres-pgvector-rls` GitHub Actions job proving non-superuser `FORCE ROW LEVEL SECURITY` cross-tenant isolation and HNSW queries against live `pgvector/pgvector:pg16`.
+- **Live Read-Only External Pull Collectors (`backend/app/connectors/pull_collectors.py`, `POST /api/v1/collectors/{provider}/pull`):** Pulls open secret-scanning & Dependabot alerts from GitHub, IAM/S3 exposure snapshots from AWS IAM endpoints, and RFC 7644 SCIM 2.0 users/roles from Okta/Entra using vaulted `ConnectorCredential` bearer tokens with SSRF validation and deterministic `dry_run` mode.
+- **Real-Time SSE Event Stream & Outbound Alerting (`backend/app/realtime/events.py`):** Added `GET /api/v1/events/stream` (Server-Sent Events), `GET /api/v1/events/recent`, and SSRF-guarded outbound alert channels (`GET/POST /api/v1/alerts/channels`, `POST /api/v1/alerts/dispatch`) formatting Slack, Discord, PagerDuty Events v2, and HMAC-SHA256 generic webhooks.
+- **Custom Policy-as-Code Drift Rules & SARIF 2.1.0 Export (`backend/app/drift/policies.py`, `backend/app/drift/sarif_export.py`):** Added `GET/POST/DELETE /api/v1/policies` evaluated automatically inside `POST /api/v1/drift/scan`, plus `GET /api/v1/export/sarif` exporting open drift findings and reachable crown-jewel attack paths as SARIF 2.1.0 for GitHub Code Scanning and CI gates.
+- **10-Tool Stdio MCP Server (`@adamblansett/ai-security-brain-mcp@0.4.0`):** Added `export_sarif_findings` and `pull_external_collector` tools.
+- **Control Plane UI v0.4.0 (`frontend/`):** Live SSE connection badge + event ticker, one-click GitHub/AWS/Okta pull collector triggers, Policy-as-Code custom rule form, SARIF 2.1.0 export preview, and outbound Slack/Discord/PagerDuty alert channel management.
+
 ## v0.3.0 — 2026-12-26
 
 ### Added
