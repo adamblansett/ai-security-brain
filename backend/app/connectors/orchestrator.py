@@ -134,6 +134,11 @@ def list_connectors(settings: Settings) -> list[dict[str, Any]]:
     return connectors
 
 
+_PULL_COLLECTOR_NAMES = frozenset(
+    {"github-collector", "aws-iam-collector", "okta-scim-collector"}
+)
+
+
 async def upsert_connector_credential(
     db: AsyncSession,
     *,
@@ -145,10 +150,11 @@ async def upsert_connector_credential(
     actor_id: str,
 ) -> dict[str, Any]:
     """Store an authenticated-vault encrypted connector credential for a tenant."""
-    if connector_name not in _MODE_A_SYNC_TEMPLATES:
+    allowed = set(_MODE_A_SYNC_TEMPLATES) | set(_PULL_COLLECTOR_NAMES)
+    if connector_name not in allowed:
         raise ValueError(
             f"Unsupported connector '{connector_name}'. "
-            f"Expected one of: {sorted(_MODE_A_SYNC_TEMPLATES)}"
+            f"Expected one of: {sorted(allowed)}"
         )
     token = api_token.strip()
     if len(token) < 8:

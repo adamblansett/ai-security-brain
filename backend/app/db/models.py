@@ -230,3 +230,47 @@ class ConnectorCredential(Base):
     updated_by: Mapped[str] = mapped_column(String(120), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
+
+class DriftPolicy(Base):
+    __tablename__ = "drift_policies"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "rule_id", name="uq_drift_policy_tenant_rule"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    rule_id: Mapped[str] = mapped_column(String(48), nullable=False)
+    domain: Mapped[str] = mapped_column(String(40), default="custom_policy", nullable=False)
+    severity: Mapped[str] = mapped_column(String(24), default="high", nullable=False)
+    title: Mapped[str] = mapped_column(String(240), nullable=False)
+    target_type: Mapped[str] = mapped_column(String(16), default="node", nullable=False)
+    match_kind: Mapped[str] = mapped_column(String(40), nullable=False)
+    condition: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    control_codes: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class AlertChannel(Base):
+    __tablename__ = "alert_channels"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "name", name="uq_alert_channel_tenant_name"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    channel_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    webhook_url: Mapped[str] = mapped_column(String(400), nullable=False)
+    encrypted_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    min_severity: Mapped[str] = mapped_column(String(24), default="high", nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+

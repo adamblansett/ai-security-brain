@@ -497,3 +497,220 @@ async def test_sarif_and_cloud_iam_ingestion_and_vaulted_credentials(client: Asy
     audit = (await client.get("/api/v1/audit/verify")).json()
     assert audit["valid"] is True
 
+
+async def test_pull_collectors_dry_run_and_live_http_transport(client: AsyncClient) -> None:
+    import httpx
+
+    from app.connectors.pull_collectors import pull_github_security, pull_okta_scim
+    from app.core.config import get_settings
+
+    await client.post("/api/v1/seed/demo")
+    tenants = (await client.get("/api/v1/tenants")).json()
+    tenant = tenants[0]
+    tenant_id = tenant["id"]
+
+    # 1. Dry-run pulls across all three read-only providers
+    gh_dry = await client.post(
+        "/api/v1/collectors/github/pull",
+        json={"tenant_id": tenant_id, "repo_full_name": "acme/web-app", "dry_run": True},
+    )
+    assert gh_dry.status_code == 200
+    assert gh_dry.json()["secret_alerts"] == 1
+    assert gh_dry.json()["dependabot_alerts"] == 1
+
+    aws_dry = await client.post(
+        "/api/v1/collectors/aws_iam/pull",
+        json={"tenant_id": tenant_id, "dry_run": True},
+    )
+    assert aws_dry.status_code == 200
+    assert aws_dry.json()["nodes_upserted"] == 3
+
+    okta_dry = await client.post(
+        "/api/v1/collectors/okta_scim/pull",
+        json={"tenant_id": tenant_id, "dry_run": True},
+    )
+    assert okta_dry.status_code == 200
+    assert okta_dry.json()["users_processed"] == 1
+
+    bad_prov = await client.post(
+        "/api/v1/collectors/nonexistent/pull",
+        json={"tenant_id": tenant_id, "dry_run": True},
+    )
+    assert bad_prov.status_code == 400
+
+    # 2. Live HTTP transport test using vaulted credentials for GitHub & Okta SCIM
+    await client.post(
+        "/api/v1/connectors/github-collector/credentials",
+        json={
+            "tenant_id": tenant_id,
+            "api_token": "ghp_mocktoken1234567890",
+            "endpoint_url": "https://api.github.com",
+        },
+    )
+    await client.post(
+        "/api/v1/connectors/okta-scim-collector/credentials",
+        json={
+            "tenant_id": tenant_id,
+            "api_token": "okta_scim_token_12345678",
+            "endpoint_url": "https://idp.example.com",
+        },
+    )
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization", "").startswith("Bearer ")
+        if "secret-scanning" in str(request.url):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 7,
+                        "secret_type": "stripe_key",
+                        "secret_type_display_name": "Stripe Live Key",
+                    }
+                ],
+            )
+        if "dependabot" in str(request.url):
+            return httpx.Response(200, json=[])
+        if "/scim/v2/Users" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "Resources": [
+                        {
+                            "id": "u-live-1",
+                            "userName": "admin.live@acme.io",
+                            "active": True,
+                            "mfaEnabled": False,
+                            "roles": [{"value": "OrgAdmin"}],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_mock_handler)
+    factory = get_session_factory()
+    async with factory() as session:
+        gh_live = await pull_github_security(
+            session,
+            settings=get_settings(),
+            tenant_id=tenant_id,
+            tenant_slug=tenant["slug"],
+            repo_full_name="acme/payments",
+            actor_id="tester",
+            dry_run=False,
+            transport=transport,
+        )
+        assert gh_live["mode"] == "live_pull"
+        assert gh_live["secret_alerts"] == 1
+
+        okta_live = await pull_okta_scim(
+            session,
+            settings=get_settings(),
+            tenant_id=tenant_id,
+            tenant_slug=tenant["slug"],
+            actor_id="tester",
+            dry_run=False,
+            transport=transport,
+        )
+        assert okta_live["mode"] == "live_pull"
+        assert okta_live["users_processed"] == 1
+
+
+async def test_custom_policy_as_code_sarif_export_sse_and_alerting(client: AsyncClient) -> None:
+    await client.post("/api/v1/seed/demo")
+    tenants = (await client.get("/api/v1/tenants")).json()
+    tenant_id = tenants[0]["id"]
+
+    # 1. Create custom Policy-as-Code drift rule flagging high-risk crown jewels
+    pol_resp = await client.post(
+        "/api/v1/policies",
+        json={
+            "tenant_id": tenant_id,
+            "rule_id": "CUSTOM-PHI-001",
+            "domain": "data_protection",
+            "severity": "critical",
+            "title": "Crown-jewel data store exceeds risk 90",
+            "target_type": "node",
+            "match_kind": "data_store",
+            "condition": {"crown_jewel": True, "min_risk_score": 90.0},
+            "control_codes": ["HIPAA:164.312(a)(1)", "SOC2:CC6.1"],
+        },
+    )
+    assert pol_resp.status_code == 201
+    policy_id = pol_resp.json()["id"]
+
+    listed_pol = (await client.get(f"/api/v1/policies?tenant_id={tenant_id}")).json()
+    assert any(p["rule_id"] == "CUSTOM-PHI-001" for p in listed_pol)
+
+    # 2. Drift scan evaluates custom policies alongside built-in rules
+    scan = (await client.post("/api/v1/drift/scan", json={"tenant_id": tenant_id})).json()
+    assert scan["custom_policies_evaluated"] >= 1
+    assert any(f["rule_id"] == "CUSTOM-PHI-001" for f in scan["findings"])
+
+    # 3. Export SARIF 2.1.0 report containing custom drift finding + attack paths
+    sarif_resp = await client.get(f"/api/v1/export/sarif?tenant_id={tenant_id}")
+    assert sarif_resp.status_code == 200
+    sarif = sarif_resp.json()
+    assert sarif["version"] == "2.1.0"
+    assert sarif["runs"][0]["tool"]["driver"]["name"] == "AegisBrain"
+    exported_rules = {r["ruleId"] for r in sarif["runs"][0]["results"]}
+    assert "CUSTOM-PHI-001" in exported_rules
+    assert "BRAIN-PATH-001" in exported_rules
+
+    # 4. Outbound alert channel SSRF guard + Slack/PagerDuty dry-run formatting
+    bad_ch = await client.post(
+        "/api/v1/alerts/channels",
+        json={
+            "tenant_id": tenant_id,
+            "name": "evil-metadata",
+            "channel_type": "slack",
+            "webhook_url": "http://169.254.169.254/latest/meta-data",
+            "min_severity": "high",
+        },
+    )
+    assert bad_ch.status_code == 400
+
+    ok_ch = await client.post(
+        "/api/v1/alerts/channels",
+        json={
+            "tenant_id": tenant_id,
+            "name": "secops-slack",
+            "channel_type": "slack",
+            "webhook_url": "https://hooks.slack.com/services/T000/B000/XXXX",
+            "min_severity": "high",
+        },
+    )
+    assert ok_ch.status_code == 201
+
+    disp = await client.post(
+        "/api/v1/alerts/dispatch",
+        json={
+            "tenant_id": tenant_id,
+            "title": "Critical Choke Point Exposed",
+            "severity": "critical",
+            "summary": "CUSTOM-PHI-001 triggered on EHR Patient DB.",
+            "dry_run": True,
+        },
+    )
+    assert disp.status_code == 200
+    assert disp.json()["delivered_count"] == 1
+    assert disp.json()["deliveries"][0]["status"] == "dry_run_formatted"
+
+    # 5. Real-time SSE stream replays recent events and emits connected frame
+    sse = await client.get(f"/api/v1/events/stream?tenant_id={tenant_id}&max_events=2")
+    assert sse.status_code == 200
+    assert "text/event-stream" in sse.headers["content-type"]
+    assert "event: stream.connected" in sse.text
+
+    recent = (await client.get(f"/api/v1/events/recent?tenant_id={tenant_id}")).json()
+    assert len(recent["events"]) >= 2
+
+    # 6. Delete policy cleanly
+    del_resp = await client.delete(f"/api/v1/policies/{policy_id}")
+    assert del_resp.status_code == 200
+
+    audit = (await client.get("/api/v1/audit/verify")).json()
+    assert audit["valid"] is True
+
+

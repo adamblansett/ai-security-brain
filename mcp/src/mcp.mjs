@@ -66,6 +66,31 @@ export const TOOLS = [
     },
   },
   {
+    name: "export_sarif_findings",
+    description:
+      "Export open AegisBrain drift findings and reachable crown-jewel attack paths as SARIF 2.1.0 JSON for CI / GitHub Code Scanning.",
+    inputSchema: {
+      type: "object",
+      properties: { tenant_id: { type: "string" } },
+      required: ["tenant_id"],
+    },
+  },
+  {
+    name: "pull_external_collector",
+    description:
+      "Trigger a read-only external pull collector (github, aws_iam, or okta_scim) using vaulted credentials or dry-run mode.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tenant_id: { type: "string" },
+        provider: { type: "string", enum: ["github", "aws_iam", "okta_scim"] },
+        repo_full_name: { type: "string" },
+        dry_run: { type: "boolean" },
+      },
+      required: ["tenant_id", "provider"],
+    },
+  },
+  {
     name: "investigate_incident",
     description: "Run the 5-agent grounded investigation pipeline citing graph node/edge IDs and hashes.",
     inputSchema: {
@@ -141,6 +166,17 @@ export async function handleToolCall(name, args = {}, caller = callBrainApi) {
           repo_name: args.repo_name,
           target_external_key: args.target_external_key,
           sarif: args.sarif,
+        },
+      });
+    case "export_sarif_findings":
+      return caller(`/api/v1/export/sarif?tenant_id=${encodeURIComponent(args.tenant_id)}`);
+    case "pull_external_collector":
+      return caller(`/api/v1/collectors/${encodeURIComponent(args.provider)}/pull`, {
+        method: "POST",
+        body: {
+          tenant_id: args.tenant_id,
+          repo_full_name: args.repo_full_name || "",
+          dry_run: args.dry_run !== false,
         },
       });
     case "investigate_incident":

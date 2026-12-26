@@ -3,9 +3,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688.svg)](https://fastapi.tiangolo.com/)
-[![MCP](https://img.shields.io/badge/MCP-8%20Tools-6366F1.svg)](mcp/)
+[![MCP](https://img.shields.io/badge/MCP-10%20Tools-6366F1.svg)](mcp/)
 
-> Open-source, self-hosted **AI IT Security Brain** uniting SIEM/SOC alerts, SARIF 2.1.0 scanner outputs, identity & SCIM access, cloud/K8s posture, CI/CD secrets, and compliance controls into a single **PostgreSQL 16 + `pgvector` Security Knowledge Graph** with deterministic attack-path & What-If simulation, a 5-agent grounded investigation loop, dry-run auto-patching, tiered local-first LLMs, and an 8-tool stdio MCP sensor mesh.
+> Open-source, self-hosted **AI IT Security Brain** uniting SIEM/SOC alerts, live GitHub/AWS/Okta pull collectors, SARIF 2.1.0 ingest & export, identity & SCIM access, cloud/K8s posture, CI/CD secrets, Policy-as-Code drift rules, and compliance controls into a single **PostgreSQL 16 + `pgvector` HNSW Security Knowledge Graph** with deterministic attack-path & What-If simulation, a 5-agent grounded investigation loop, dry-run auto-patching, live SSE + Slack/Discord/PagerDuty alerting, tiered local-first LLMs, and a 10-tool stdio MCP sensor mesh.
 
 **Live Interactive Simulator:** [adamblansett.com/tools/security-brain-simulator](https://adamblansett.com/tools/security-brain-simulator/) · **Case Study:** [adamblansett.com/portfolio/ai-security-brain](https://adamblansett.com/portfolio/ai-security-brain/)
 
@@ -114,10 +114,11 @@ docker compose up --build
 | Health & Metrics | `GET /health`, `/health/live`, `/health/ready`, `/metrics` |
 | Auth & Tenants | `GET /auth/me`, `POST /auth/token`, `GET/POST /tenants`, `GET /tenants/msp-rollup` |
 | Knowledge Graph | `GET /graph`, `POST /graph/nodes`, `POST /graph/edges`, `GET /graph/search` |
-| Native Ingestion | `POST /ingest/sarif`, `POST /ingest/cloud-iam`, `POST /webhooks/alertmanager`, `POST /webhooks/github` |
+| Ingestion & Pull Collectors | `POST /ingest/sarif`, `POST /ingest/cloud-iam`, `POST /collectors/{provider}/pull`, `POST /webhooks/alertmanager`, `POST /webhooks/github` |
 | Attack Paths & What-If | `POST /attack-paths/simulate`, `POST /attack-paths/what-if`, `GET /attack-paths` |
 | Investigations | `GET /investigations`, `POST /investigations/run` |
-| Drift & Patches | `POST /drift/scan`, `GET /drift/findings`, `GET /patches`, `POST /patches/synthesize`, `POST /patches/{id}/dispatch` |
+| Drift, Policies & SARIF | `POST /drift/scan`, `GET /drift/findings`, `GET/POST/DELETE /policies`, `GET /export/sarif`, `GET /patches`, `POST /patches/synthesize`, `POST /patches/{id}/dispatch` |
+| Real-Time SSE & Alerts | `GET /events/stream`, `GET /events/recent`, `GET/POST /alerts/channels`, `POST /alerts/dispatch` |
 | Compliance & Connectors | `GET /compliance/posture`, `POST /compliance/evidence-bundle`, `GET /connectors`, `POST /connectors/{name}/sync`, `GET /connectors/credentials`, `POST /connectors/{name}/credentials` |
 | Governance & Seed | `GET /approvals`, `POST /approvals/{id}/decide`, `GET /audit/events`, `GET /audit/verify`, `POST /pii/redact`, `POST /seed/demo` |
 

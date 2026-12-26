@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +23,12 @@ from app.connectors.orchestrator import (
     sync_connector,
     upsert_connector_credential,
 )
+from app.connectors.pull_collectors import (
+    PULL_PROVIDERS,
+    pull_aws_iam,
+    pull_github_security,
+    pull_okta_scim,
+)
 from app.core.config import Settings, get_settings
 from app.core.security import (
     ActorContext,
@@ -36,12 +42,15 @@ from app.db.models import (
     AttackPath,
     AuditEvent,
     DriftFinding,
+    DriftPolicy,
     GraphSnapshot,
     Investigation,
     RemediationPatch,
     Tenant,
 )
 from app.db.session import get_db, set_rls_tenant_context
+from app.drift.policies import evaluate_custom_policies, validate_policy_spec
+from app.drift.sarif_export import export_findings_to_sarif
 from app.drift.scanner import evaluate_graph_drift
 from app.governance.service import append_audit_event, verify_audit_chain
 from app.graph.service import (
@@ -54,6 +63,12 @@ from app.graph.service import (
 from app.ingestion.parsers import ingest_cloud_iam_snapshot, ingest_sarif_report
 from app.llm.pii import redact_pii_and_secrets
 from app.patches.synthesizer import synthesize_patch
+from app.realtime.events import (
+    dispatch_outbound_alerts,
+    event_bus,
+    list_alert_channels,
+    upsert_alert_channel,
+)
 from app.seed.demo import seed_demo_data
 from app.simulation.engine import simulate_attack_paths, simulate_what_if_remediation
 from app.webhooks.handler import (
@@ -136,6 +151,41 @@ class InvestigationRequest(BaseModel):
 
 class DriftScanRequest(BaseModel):
     tenant_id: str
+
+
+class DriftPolicyCreate(BaseModel):
+    tenant_id: str
+    rule_id: str = Field(min_length=3, max_length=48)
+    domain: str = Field(default="custom_policy", max_length=40)
+    severity: str = Field(default="high")
+    title: str = Field(min_length=3, max_length=240)
+    target_type: str = Field(default="node")
+    match_kind: str = Field(min_length=1, max_length=40)
+    condition: dict[str, Any]
+    control_codes: list[str] = Field(default_factory=list)
+
+
+class CollectorPullRequest(BaseModel):
+    tenant_id: str
+    repo_full_name: str = ""
+    dry_run: bool = True
+
+
+class AlertChannelCreate(BaseModel):
+    tenant_id: str
+    name: str = Field(min_length=2, max_length=80)
+    channel_type: str
+    webhook_url: str = Field(min_length=8, max_length=400)
+    secret_value: str | None = None
+    min_severity: str = Field(default="high")
+
+
+class AlertDispatchRequest(BaseModel):
+    tenant_id: str
+    title: str = Field(min_length=3, max_length=200)
+    severity: str = Field(default="high")
+    summary: str = Field(min_length=3, max_length=1000)
+    dry_run: bool = True
 
 
 class PatchSynthesizeRequest(BaseModel):
@@ -682,7 +732,20 @@ async def run_drift_scan(
 ) -> dict[str, Any]:
     await _require_tenant(db, req.tenant_id)
     nodes, edges = await get_tenant_graph(db, req.tenant_id)
-    raw = evaluate_graph_drift(nodes, edges)
+    custom_policies = list(
+        (
+            await db.execute(
+                select(DriftPolicy).where(
+                    DriftPolicy.tenant_id == req.tenant_id, DriftPolicy.enabled.is_(True)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    raw = evaluate_graph_drift(nodes, edges) + evaluate_custom_policies(
+        nodes, edges, custom_policies
+    )
     created: list[dict[str, Any]] = []
     for d in raw:
         df = DriftFinding(
@@ -703,10 +766,22 @@ async def run_drift_scan(
         tenant_id=req.tenant_id,
         event_type="drift.scanned",
         actor_id=actor.actor_id,
-        payload={"findings_count": len(created)},
+        payload={
+            "findings_count": len(created),
+            "custom_policies_evaluated": len(custom_policies),
+        },
     )
     await db.commit()
-    return {"findings_count": len(created), "findings": created}
+    event_bus.publish(
+        req.tenant_id,
+        "drift.scanned",
+        {"findings_count": len(created), "custom_policies_evaluated": len(custom_policies)},
+    )
+    return {
+        "findings_count": len(created),
+        "custom_policies_evaluated": len(custom_policies),
+        "findings": created,
+    }
 
 
 @router.get("/drift/findings")
@@ -1071,7 +1146,7 @@ async def ingest_sarif(
 ) -> dict[str, Any]:
     tenant = await _require_tenant(db, req.tenant_id)
     try:
-        return await ingest_sarif_report(
+        res = await ingest_sarif_report(
             db,
             tenant_id=tenant.id,
             tenant_slug=tenant.slug,
@@ -1082,6 +1157,8 @@ async def ingest_sarif(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    event_bus.publish(tenant.id, "ingest.sarif", res)
+    return res
 
 
 @router.post("/ingest/cloud-iam")
@@ -1094,7 +1171,7 @@ async def ingest_cloud_iam(
 ) -> dict[str, Any]:
     tenant = await _require_tenant(db, req.tenant_id)
     try:
-        return await ingest_cloud_iam_snapshot(
+        res = await ingest_cloud_iam_snapshot(
             db,
             tenant_id=tenant.id,
             tenant_slug=tenant.slug,
@@ -1103,6 +1180,300 @@ async def ingest_cloud_iam(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    event_bus.publish(tenant.id, "ingest.cloud_iam", res)
+    return res
+
+
+@router.post("/collectors/{provider}/pull")
+async def pull_external_collector(
+    provider: str,
+    req: CollectorPullRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    """Trigger a read-only external pull collector (github, aws_iam, okta_scim)."""
+    prov = provider.strip().lower()
+    if prov not in PULL_PROVIDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported pull collector '{prov}'. Expected: {sorted(PULL_PROVIDERS)}",
+        )
+    tenant = await _require_tenant(db, req.tenant_id)
+    try:
+        if prov == "github":
+            res = await pull_github_security(
+                db,
+                settings=settings,
+                tenant_id=tenant.id,
+                tenant_slug=tenant.slug,
+                repo_full_name=req.repo_full_name,
+                actor_id=actor.actor_id,
+                dry_run=req.dry_run,
+            )
+        elif prov == "aws_iam":
+            res = await pull_aws_iam(
+                db,
+                settings=settings,
+                tenant_id=tenant.id,
+                tenant_slug=tenant.slug,
+                actor_id=actor.actor_id,
+                dry_run=req.dry_run,
+            )
+        else:
+            res = await pull_okta_scim(
+                db,
+                settings=settings,
+                tenant_id=tenant.id,
+                tenant_slug=tenant.slug,
+                actor_id=actor.actor_id,
+                dry_run=req.dry_run,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    event_bus.publish(tenant.id, "collector.pulled", res)
+    return res
+
+
+@router.get("/policies")
+async def list_policies(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    await _require_tenant(db, tenant_id)
+    rows = (
+        (
+            await db.execute(
+                select(DriftPolicy)
+                .where(DriftPolicy.tenant_id == tenant_id)
+                .order_by(DriftPolicy.rule_id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": p.id,
+            "rule_id": p.rule_id,
+            "domain": p.domain,
+            "severity": p.severity,
+            "title": p.title,
+            "target_type": p.target_type,
+            "match_kind": p.match_kind,
+            "condition": p.condition,
+            "control_codes": p.control_codes,
+            "enabled": p.enabled,
+            "created_by": p.created_by,
+        }
+        for p in rows
+    ]
+
+
+@router.post("/policies", status_code=201)
+async def create_policy(
+    req: DriftPolicyCreate,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    await _require_tenant(db, req.tenant_id)
+    try:
+        validate_policy_spec(
+            target_type=req.target_type,
+            severity=req.severity,
+            match_kind=req.match_kind,
+            condition=req.condition,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    existing = (
+        await db.execute(
+            select(DriftPolicy).where(
+                DriftPolicy.tenant_id == req.tenant_id, DriftPolicy.rule_id == req.rule_id
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail=f"Policy rule_id already exists: {req.rule_id}")
+
+    policy = DriftPolicy(
+        tenant_id=req.tenant_id,
+        rule_id=req.rule_id,
+        domain=req.domain,
+        severity=req.severity,
+        title=req.title,
+        target_type=req.target_type,
+        match_kind=req.match_kind,
+        condition=req.condition,
+        control_codes=req.control_codes,
+        enabled=True,
+        created_by=actor.actor_id,
+    )
+    db.add(policy)
+    await db.flush()
+    await append_audit_event(
+        db,
+        tenant_id=req.tenant_id,
+        event_type="policy.created",
+        actor_id=actor.actor_id,
+        payload={"policy_id": policy.id, "rule_id": policy.rule_id},
+    )
+    await db.commit()
+    event_bus.publish(req.tenant_id, "policy.created", {"rule_id": policy.rule_id})
+    return {
+        "id": policy.id,
+        "rule_id": policy.rule_id,
+        "domain": policy.domain,
+        "severity": policy.severity,
+        "title": policy.title,
+        "target_type": policy.target_type,
+        "match_kind": policy.match_kind,
+        "condition": policy.condition,
+        "control_codes": policy.control_codes,
+        "enabled": policy.enabled,
+    }
+
+
+@router.delete("/policies/{policy_id}")
+async def delete_policy(
+    policy_id: str,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(require_roles("sec_approver", "msp_admin", "platform_admin")),
+) -> dict[str, str]:
+    policy = (
+        await db.execute(select(DriftPolicy).where(DriftPolicy.id == policy_id))
+    ).scalar_one_or_none()
+    if policy is None:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    tenant_id = policy.tenant_id
+    rule_id = policy.rule_id
+    await db.delete(policy)
+    await append_audit_event(
+        db,
+        tenant_id=tenant_id,
+        event_type="policy.deleted",
+        actor_id=actor.actor_id,
+        payload={"policy_id": policy_id, "rule_id": rule_id},
+    )
+    await db.commit()
+    return {"deleted": policy_id, "rule_id": rule_id}
+
+
+@router.get("/export/sarif")
+async def export_sarif(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Export open drift findings & reachable attack paths as SARIF 2.1.0 for CI / Code Scanning."""
+    tenant = await _require_tenant(db, tenant_id)
+    findings = list(
+        (await db.execute(select(DriftFinding).where(DriftFinding.tenant_id == tenant_id)))
+        .scalars()
+        .all()
+    )
+    nodes, edges = await get_tenant_graph(db, tenant_id)
+    sim = simulate_attack_paths(nodes, edges, limit=10)
+    return export_findings_to_sarif(
+        tenant_slug=tenant.slug,
+        findings=findings,
+        attack_paths=sim["attack_paths"],
+        app_version=settings.app_version,
+    )
+
+
+@router.get("/events/stream")
+async def stream_events(
+    tenant_id: str = Query(...),
+    max_events: int | None = Query(None, ge=1, le=50),
+    replay_recent: bool = Query(True),
+    db: AsyncSession = Depends(get_db),
+) -> StreamingResponse:
+    """Real-time Server-Sent Events (SSE) stream of tenant security brain activity."""
+    await _require_tenant(db, tenant_id)
+    return StreamingResponse(
+        event_bus.subscribe(
+            tenant_id,
+            replay_recent=replay_recent,
+            max_events=max_events,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/events/recent")
+async def recent_events(
+    tenant_id: str = Query(...),
+    limit: int = Query(20, ge=1, le=50),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    await _require_tenant(db, tenant_id)
+    return {"tenant_id": tenant_id, "events": event_bus.recent(tenant_id, limit=limit)}
+
+
+@router.get("/alerts/channels")
+async def get_alert_channels(
+    tenant_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    _actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> list[dict[str, Any]]:
+    await _require_tenant(db, tenant_id)
+    return await list_alert_channels(db, tenant_id)
+
+
+@router.post("/alerts/channels", status_code=201)
+async def create_alert_channel(
+    req: AlertChannelCreate,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    actor: ActorContext = Depends(require_roles("sec_approver", "msp_admin", "platform_admin")),
+) -> dict[str, Any]:
+    await _require_tenant(db, req.tenant_id)
+    try:
+        return await upsert_alert_channel(
+            db,
+            settings=settings,
+            tenant_id=req.tenant_id,
+            name=req.name,
+            channel_type=req.channel_type,
+            webhook_url=req.webhook_url,
+            secret_value=req.secret_value,
+            min_severity=req.min_severity,
+            actor_id=actor.actor_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/alerts/dispatch")
+async def dispatch_alerts(
+    req: AlertDispatchRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    tenant = await _require_tenant(db, req.tenant_id)
+    return await dispatch_outbound_alerts(
+        db,
+        settings=settings,
+        tenant_id=tenant.id,
+        tenant_slug=tenant.slug,
+        title=req.title,
+        severity=req.severity,
+        summary=req.summary,
+        actor_id=actor.actor_id,
+        dry_run=req.dry_run,
+    )
 
 
 @router.post("/webhooks/alertmanager")
@@ -1118,9 +1489,11 @@ async def webhook_alertmanager(
         raise HTTPException(status_code=401, detail="Invalid webhook HMAC-SHA256 signature")
     tenant = await _require_tenant(db, tenant_id)
     payload = await request.json()
-    return await ingest_alertmanager_webhook(
+    res = await ingest_alertmanager_webhook(
         db, tenant_id=tenant.id, tenant_slug=tenant.slug, payload=payload
     )
+    event_bus.publish(tenant.id, "webhook.alertmanager", res)
+    return res
 
 
 @router.post("/webhooks/github")
@@ -1136,9 +1509,11 @@ async def webhook_github(
         raise HTTPException(status_code=401, detail="Invalid GitHub HMAC-SHA256 signature")
     tenant = await _require_tenant(db, tenant_id)
     payload = await request.json()
-    return await ingest_github_security_webhook(
+    res = await ingest_github_security_webhook(
         db, tenant_id=tenant.id, tenant_slug=tenant.slug, payload=payload
     )
+    event_bus.publish(tenant.id, "webhook.github", res)
+    return res
 
 
 @router.get("/audit/events")
