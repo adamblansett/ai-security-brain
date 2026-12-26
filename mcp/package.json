@@ -18,6 +18,12 @@
   "scripts": {
     "test": "node --test test/mcp.test.mjs"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adamblansett/ai-security-brain.git",
+    "directory": "mcp"
+  },
+  "homepage": "https://github.com/adamblansett/ai-security-brain",
   "engines": {
     "node": ">=20.0.0"
   }
