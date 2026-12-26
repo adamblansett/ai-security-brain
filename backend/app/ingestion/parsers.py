@@ -5,16 +5,70 @@ from __future__ import annotations
 import hashlib
 import re
 from typing import Any
+from urllib.parse import urlparse
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.models import GraphEdge, GraphNode
 from app.governance.service import append_audit_event
 from app.graph.service import capture_snapshot, upsert_edge, upsert_node
 
-_SECRET_HINTS = re.compile(
-    r"(secret|token|api[_-]?key|credential|password|private[_-]?key|gitleaks|trufflehog|aws_access)",
+_SECRET_SCANNERS = frozenset(
+    {
+        "gitleaks",
+        "trufflehog",
+        "detect-secrets",
+        "secret-scanning",
+        "github-secret-scanning",
+        "kingfisher",
+    }
+)
+_SECRET_TAGS = frozenset(
+    {
+        "secret",
+        "secrets",
+        "credential",
+        "credentials",
+        "hardcoded-secret",
+        "secret-scanning",
+        "cwe-798",
+        "external/cwe/cwe-798",
+    }
+)
+_SECRET_RULE_ID_RE = re.compile(
+    r"(secret|api[_-]?key|access[_-]?key|private[_-]?key|aws[_-]?key|"
+    r"credential|hardcoded[_-]?(secret|password|token)|cwe-798|gitleaks|trufflehog)",
     re.I,
 )
+
+
+def _normalize_repo_from_uri(uri: str) -> str:
+    """Derive an owner-qualified repository identity from a SARIF repositoryUri."""
+    raw = uri.strip()
+    if not raw:
+        return ""
+    # Handle SCP-style Git URLs (e.g., git@github.com:acme/api.git)
+    scp_match = re.match(r"^[^@/\s]+@[^:/\s]+:(.+)$", raw)
+    if scp_match:
+        path = scp_match.group(1).strip("/").removesuffix(".git")
+        return path or raw
+    parsed = urlparse(raw)
+    if parsed.scheme and parsed.path:
+        path = parsed.path.strip("/").removesuffix(".git")
+        if path:
+            return path
+    return raw.strip("/").removesuffix(".git")
+
+
+def _is_secret_finding(tool_name: str, rule_id: str, tags: list[str]) -> bool:
+    """Classify secret-detection findings from scanner/rule/tag metadata (not free-form text)."""
+    tool_l = tool_name.strip().lower()
+    if tool_l in _SECRET_SCANNERS or "secret" in tool_l:
+        return True
+    if any(t.strip().lower() in _SECRET_TAGS for t in tags):
+        return True
+    return bool(_SECRET_RULE_ID_RE.search(rule_id))
 
 
 def _sarif_risk_score(level: str, security_severity: Any) -> float:
@@ -66,20 +120,31 @@ async def ingest_sarif_report(
         if tool_name not in tools_seen:
             tools_seen.append(tool_name)
 
-        if not resolved_repo:
+        run_repo = resolved_repo
+        if not run_repo:
             vcp = run.get("versionControlProvenance")
             if isinstance(vcp, list) and vcp and isinstance(vcp[0], dict):
                 uri = str(vcp[0].get("repositoryUri") or "").strip()
                 if uri:
-                    resolved_repo = uri.rstrip("/").split("/")[-1].removesuffix(".git")
-        repo_label = resolved_repo or "workspace-repo"
+                    run_repo = _normalize_repo_from_uri(uri)
+        repo_label = run_repo or "workspace-repo"
+        if not resolved_repo and run_repo:
+            resolved_repo = run_repo
 
+        rules_list: list[dict[str, Any]] = []
         rule_meta: dict[str, dict[str, Any]] = {}
         raw_rules = driver.get("rules")
         if isinstance(raw_rules, list):
             for rule in raw_rules:
-                if isinstance(rule, dict) and rule.get("id"):
-                    rule_meta[str(rule["id"])] = rule
+                if isinstance(rule, dict):
+                    rules_list.append(rule)
+                    if rule.get("id"):
+                        rule_meta[str(rule["id"])] = rule
+
+        run_artifacts: list[dict[str, Any]] = []
+        raw_artifacts = run.get("artifacts")
+        if isinstance(raw_artifacts, list):
+            run_artifacts = [a for a in raw_artifacts if isinstance(a, dict)]
 
         repo_node = await upsert_node(
             db,
@@ -99,14 +164,25 @@ async def ingest_sarif_report(
                 if clean_target.startswith(f"{tenant_slug}:")
                 else f"{tenant_slug}:{clean_target}"
             )
-            target_node = await upsert_node(
-                db,
-                tenant_id=tenant_id,
-                external_key=full_target,
-                node_kind="asset",
-                label=clean_target.split(":", 1)[-1],
-                risk_score=74.0,
-            )
+            existing_target = (
+                await db.execute(
+                    select(GraphNode).where(
+                        GraphNode.tenant_id == tenant_id,
+                        GraphNode.external_key == full_target,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing_target is not None:
+                target_node = existing_target
+            else:
+                target_node = await upsert_node(
+                    db,
+                    tenant_id=tenant_id,
+                    external_key=full_target,
+                    node_kind="asset",
+                    label=clean_target.split(":", 1)[-1],
+                    risk_score=74.0,
+                )
 
         raw_results = run.get("results")
         if not isinstance(raw_results, list):
@@ -115,24 +191,39 @@ async def ingest_sarif_report(
         for res_idx, result in enumerate(raw_results):
             if not isinstance(result, dict):
                 continue
-            rule_id = str(result.get("ruleId") or f"RULE-{res_idx}")
-            rule_info = rule_meta.get(rule_id, {})
+
+            rule_info: dict[str, Any] = {}
+            raw_rule_id = result.get("ruleId")
+            raw_rule_idx = result.get("ruleIndex")
+            if raw_rule_idx is None and isinstance(result.get("rule"), dict):
+                raw_rule_idx = result["rule"].get("index")
+                if not raw_rule_id:
+                    raw_rule_id = result["rule"].get("id")
+
+            indexed_rule: dict[str, Any] | None = None
+            if raw_rule_idx is not None:
+                try:
+                    idx_int = int(raw_rule_idx)
+                    if 0 <= idx_int < len(rules_list):
+                        indexed_rule = rules_list[idx_int]
+                except (TypeError, ValueError):
+                    indexed_rule = None
+
+            if raw_rule_id:
+                rule_id = str(raw_rule_id)
+                rule_info = rule_meta.get(rule_id) or (indexed_rule or {})
+            elif indexed_rule is not None:
+                rule_info = indexed_rule
+                rule_id = str(indexed_rule.get("id") or f"RULE-{res_idx}")
+            else:
+                rule_id = f"RULE-{res_idx}"
+
             rule_props = rule_info.get("properties")
             if not isinstance(rule_props, dict):
                 rule_props = {}
             res_props = result.get("properties")
             if not isinstance(res_props, dict):
                 res_props = {}
-
-            msg_obj = result.get("message")
-            msg_text = (
-                str(msg_obj.get("text") or "")
-                if isinstance(msg_obj, dict)
-                else str(msg_obj or "")
-            ).strip()
-            short_desc = ""
-            if isinstance(rule_info.get("shortDescription"), dict):
-                short_desc = str(rule_info["shortDescription"].get("text") or "").strip()
 
             artifact_uri = ""
             start_line = 0
@@ -142,7 +233,16 @@ async def ingest_sarif_report(
                 if isinstance(phys, dict):
                     art = phys.get("artifactLocation")
                     if isinstance(art, dict):
-                        artifact_uri = str(art.get("uri") or "")
+                        artifact_uri = str(art.get("uri") or "").strip()
+                        if not artifact_uri and art.get("index") is not None:
+                            try:
+                                art_idx = int(art["index"])
+                                if 0 <= art_idx < len(run_artifacts):
+                                    art_loc = run_artifacts[art_idx].get("location")
+                                    if isinstance(art_loc, dict):
+                                        artifact_uri = str(art_loc.get("uri") or "").strip()
+                            except (TypeError, ValueError):
+                                artifact_uri = ""
                     reg = phys.get("region")
                     if isinstance(reg, dict):
                         try:
@@ -152,8 +252,7 @@ async def ingest_sarif_report(
 
             tags_raw = rule_props.get("tags")
             tags = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
-            combined_text = f"{tool_name} {rule_id} {short_desc} {msg_text} {' '.join(tags)}"
-            is_secret = bool(_SECRET_HINTS.search(combined_text))
+            is_secret = _is_secret_finding(tool_name, rule_id, tags)
             node_kind = "secret" if is_secret else "vulnerability"
 
             level = str(result.get("level") or "warning")
@@ -165,7 +264,19 @@ async def ingest_sarif_report(
             fingerprint_src = f"{tool_name}|{repo_label}|{rule_id}|{artifact_uri}|{start_line}"
             fp = hashlib.sha256(fingerprint_src.encode("utf-8")).hexdigest()[:12]
             ext_key = f"{tenant_slug}:sarif:{node_kind}:{rule_id[:36]}:{fp}"
-            label = f"[{tool_name}] {rule_id}: {(msg_text or short_desc or artifact_uri)[:120]}"
+
+            # Build labels strictly from rule/location metadata so raw matched secrets
+            # in free-form SARIF messages are never persisted in plaintext graph labels.
+            loc_part = (
+                f"{artifact_uri}:{start_line}"
+                if artifact_uri and start_line > 0
+                else artifact_uri
+            )
+            label = (
+                f"[{tool_name}] {rule_id} ({loc_part})"
+                if loc_part
+                else f"[{tool_name}] {rule_id}"
+            )
 
             finding_node = await upsert_node(
                 db,
@@ -282,8 +393,10 @@ async def ingest_cloud_iam_snapshot(
 
     resource_nodes: dict[str, str] = {}
     role_nodes: dict[str, tuple[str, dict[str, Any]]] = {}
+    active_edge_ids: set[str] = set()
     nodes_upserted = 0
     edges_upserted = 0
+    edges_removed = 0
     public_resources = 0
     unmfa_identities = 0
 
@@ -348,7 +461,7 @@ async def ingest_cloud_iam_snapshot(
             for target_rid in target_res_ids:
                 tid = resource_nodes.get(str(target_rid))
                 if tid:
-                    await upsert_edge(
+                    edge = await upsert_edge(
                         db,
                         tenant_id=tenant_id,
                         source_id=rnode.id,
@@ -358,6 +471,7 @@ async def ingest_cloud_iam_snapshot(
                         exploitability=0.9 if is_admin else 0.65,
                         evidence={"source": "cloud_iam_snapshot", "provider": provider},
                     )
+                    active_edge_ids.add(edge.id)
                     edges_upserted += 1
 
     for ident in identities:
@@ -405,7 +519,7 @@ async def ingest_cloud_iam_snapshot(
                         or bool(role_meta.get("trust_all_principals", False))
                         or bool(role_meta.get("admin", False))
                     )
-                    await upsert_edge(
+                    edge = await upsert_edge(
                         db,
                         tenant_id=tenant_id,
                         source_id=inode.id,
@@ -419,7 +533,27 @@ async def ingest_cloud_iam_snapshot(
                             "mfa_enabled": mfa_enabled,
                         },
                     )
+                    active_edge_ids.add(edge.id)
                     edges_upserted += 1
+
+    # Reconcile stale IAM edges previously owned by this tenant/provider/source so
+    # revoked role assumptions and resource grants are removed from attack paths.
+    existing_edges = (
+        (await db.execute(select(GraphEdge).where(GraphEdge.tenant_id == tenant_id)))
+        .scalars()
+        .all()
+    )
+    for existing_edge in existing_edges:
+        ev = existing_edge.evidence or {}
+        if (
+            ev.get("source") == "cloud_iam_snapshot"
+            and ev.get("provider") == provider
+            and existing_edge.id not in active_edge_ids
+        ):
+            await db.delete(existing_edge)
+            edges_removed += 1
+    if edges_removed:
+        await db.flush()
 
     snap = await capture_snapshot(db, tenant_id)
     await append_audit_event(
@@ -431,6 +565,7 @@ async def ingest_cloud_iam_snapshot(
             "provider": provider,
             "nodes_upserted": nodes_upserted,
             "edges_upserted": edges_upserted,
+            "edges_removed": edges_removed,
             "public_resources": public_resources,
             "unmfa_identities": unmfa_identities,
             "snapshot_sha256": snap.sha256_digest,
@@ -442,6 +577,7 @@ async def ingest_cloud_iam_snapshot(
         "provider": provider,
         "nodes_upserted": nodes_upserted,
         "edges_upserted": edges_upserted,
+        "edges_removed": edges_removed,
         "public_resources": public_resources,
         "unmfa_identities": unmfa_identities,
         "snapshot_sha256": snap.sha256_digest,

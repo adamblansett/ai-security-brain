@@ -165,6 +165,7 @@ async def upsert_connector_credential(
         clean_url = validate_outbound_url(
             endpoint_url.strip(),
             allow_local_orchestrator=settings.allow_local_orchestrator_urls,
+            require_https_for_remote=True,
         )
 
     envelope = encrypt_secret(token, settings.vault_master_key)
@@ -287,7 +288,9 @@ async def sync_connector(
 
     if raw_url and not dry_run:
         safe_url = validate_outbound_url(
-            raw_url, allow_local_orchestrator=settings.allow_local_orchestrator_urls
+            raw_url,
+            allow_local_orchestrator=settings.allow_local_orchestrator_urls,
+            require_https_for_remote=vault_cred is not None,
         )
         headers: dict[str, str] = {}
         if vault_cred is not None:

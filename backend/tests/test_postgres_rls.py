@@ -12,8 +12,9 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.db.models import GraphNode, Tenant
+from app.db.models import AuditEvent, GraphNode, Tenant
 from app.db.session import set_rls_tenant_context
+from app.governance.service import append_audit_event, verify_audit_chain
 from app.graph.service import semantic_search_nodes, upsert_node
 
 POSTGRES_TEST_URL = os.environ.get("POSTGRES_TEST_URL", "").strip()
@@ -22,7 +23,7 @@ POSTGRES_APP_URL = os.environ.get("POSTGRES_APP_URL", "").strip()
 
 @pytest.mark.skipif(not POSTGRES_TEST_URL, reason="POSTGRES_TEST_URL not configured")
 async def test_postgres_force_rls_isolation_and_pgvector_hnsw() -> None:
-    """Verify non-superuser FORCE RLS tenant isolation and native pgvector HNSW cosine search."""
+    """Verify non-superuser FORCE RLS tenant isolation, audit chains, and pgvector HNSW search."""
     admin_engine = create_async_engine(POSTGRES_TEST_URL, future=True)
     admin_factory = async_sessionmaker(admin_engine, expire_on_commit=False)
 
@@ -87,7 +88,35 @@ async def test_postgres_force_rls_isolation_and_pgvector_hnsw() -> None:
         assert hits[0]["external_key"] == "alpha:data:ehr-phi-vault"
         assert hits[0]["search_engine"] == "pgvector_hnsw"
 
-        # 3. Cross-tenant INSERT under Tenant A RLS context MUST fail WITH CHECK violation
+        # 3. Per-tenant SHA-256 audit chains append & verify independently under FORCE RLS
+        await append_audit_event(
+            db, tenant_id=tid_a, event_type="rls.test.1", actor_id="alpha-op", payload={"step": 1}
+        )
+        await append_audit_event(
+            db, tenant_id=tid_a, event_type="rls.test.2", actor_id="alpha-op", payload={"step": 2}
+        )
+        await db.commit()
+
+        await set_rls_tenant_context(db, tid_b)
+        await append_audit_event(
+            db, tenant_id=tid_b, event_type="rls.test.1", actor_id="beta-op", payload={"step": 1}
+        )
+        await db.commit()
+
+        await set_rls_tenant_context(db, tid_a)
+        audit_a = await verify_audit_chain(db, tenant_id=tid_a)
+        assert audit_a["valid"] is True
+        assert audit_a["checked_count"] == 2
+        visible_audit_a = (await db.execute(select(AuditEvent))).scalars().all()
+        assert all(ev.tenant_id == tid_a for ev in visible_audit_a)
+
+        await set_rls_tenant_context(db, tid_b)
+        audit_b = await verify_audit_chain(db, tenant_id=tid_b)
+        assert audit_b["valid"] is True
+        assert audit_b["checked_count"] == 1
+
+        # 4. Cross-tenant INSERT under Tenant A RLS context MUST fail WITH CHECK violation
+        await set_rls_tenant_context(db, tid_a)
         with pytest.raises(DBAPIError):
             await db.execute(
                 text(

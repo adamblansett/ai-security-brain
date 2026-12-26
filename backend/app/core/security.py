@@ -25,6 +25,7 @@ class ActorContext:
     actor_id: str
     role: str
     tenant_id: str | None = None
+    from_bearer_token: bool = False
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -86,7 +87,12 @@ def verify_token(token: str, secret_key: str) -> ActorContext:
     sub = str(payload.get("sub", ""))
     if not sub or role not in VALID_ROLES:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid claims")
-    return ActorContext(actor_id=sub, role=role, tenant_id=payload.get("tid"))
+    return ActorContext(
+        actor_id=sub,
+        role=role,
+        tenant_id=payload.get("tid"),
+        from_bearer_token=True,
+    )
 
 
 def get_current_actor(
@@ -110,7 +116,12 @@ def get_current_actor(
         dev_role = "viewer"
     dev_actor = request.headers.get("x-dev-actor", "local-operator")
     dev_tenant = request.headers.get("x-tenant-id")
-    return ActorContext(actor_id=dev_actor, role=dev_role, tenant_id=dev_tenant)
+    return ActorContext(
+        actor_id=dev_actor,
+        role=dev_role,
+        tenant_id=dev_tenant,
+        from_bearer_token=False,
+    )
 
 
 def require_roles(*allowed_roles: str) -> Callable[..., ActorContext]:
@@ -126,6 +137,32 @@ def require_roles(*allowed_roles: str) -> Callable[..., ActorContext]:
         return actor
 
     return _checker
+
+
+_CROSS_TENANT_ROLES = frozenset({"msp_admin", "platform_admin"})
+
+
+def authorize_tenant_access(actor: ActorContext, tenant_id: str) -> None:
+    """Authorize that an actor is permitted to access the requested tenant before binding RLS."""
+    if actor.tenant_id and actor.tenant_id != "*":
+        if actor.tenant_id != tenant_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Actor '{actor.actor_id}' is scoped to tenant '{actor.tenant_id}' "
+                    f"and cannot access tenant '{tenant_id}'."
+                ),
+            )
+        return
+
+    if actor.from_bearer_token and actor.role not in _CROSS_TENANT_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Role '{actor.role}' requires a tenant-scoped bearer token matching "
+                f"tenant '{tenant_id}'."
+            ),
+        )
 
 
 def check_separation_of_duties(requested_by: str, decided_by: str, enforce: bool) -> None:

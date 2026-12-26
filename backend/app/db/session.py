@@ -36,9 +36,22 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
 
 
 async def init_db() -> None:
+    """Initialize schema for SQLite dev/test; PostgreSQL must be migrated via Alembic."""
     engine = get_engine()
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    if engine.dialect.name == "sqlite":
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        return
+    # On PostgreSQL, schema + FORCE ROW LEVEL SECURITY + pgvector HNSW are managed by Alembic
+    # (executed by backend/entrypoint.sh before uvicorn starts). Verify alembic_version exists.
+    async with engine.connect() as conn:
+        res = await conn.execute(text("SELECT to_regclass('public.alembic_version')"))
+        if res.scalar_one_or_none() is None:
+            raise RuntimeError(
+                "PostgreSQL schema is not initialized via Alembic. "
+                "Run 'alembic upgrade head' before starting AegisBrain so FORCE RLS "
+                "policies and pgvector indexes are applied."
+            )
 
 
 async def get_db() -> AsyncIterator[AsyncSession]:

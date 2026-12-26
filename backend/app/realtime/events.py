@@ -179,6 +179,7 @@ async def upsert_alert_channel(
     safe_url = validate_outbound_url(
         webhook_url.strip(),
         allow_local_orchestrator=settings.allow_local_orchestrator_urls,
+        require_https_for_remote=True,
     )
     encrypted_secret = (
         encrypt_secret(secret_value.strip(), settings.vault_master_key)
@@ -314,6 +315,7 @@ async def dispatch_outbound_alerts(
             safe_url = validate_outbound_url(
                 ch.webhook_url,
                 allow_local_orchestrator=settings.allow_local_orchestrator_urls,
+                require_https_for_remote=True,
             )
             headers = {"content-type": "application/json"}
             if secret_plain and ch.channel_type == "generic_webhook":

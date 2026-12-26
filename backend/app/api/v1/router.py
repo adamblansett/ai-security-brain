@@ -32,6 +32,7 @@ from app.connectors.pull_collectors import (
 from app.core.config import Settings, get_settings
 from app.core.security import (
     ActorContext,
+    authorize_tenant_access,
     check_separation_of_duties,
     get_current_actor,
     issue_token,
@@ -223,7 +224,13 @@ class ConnectorCredentialRequest(BaseModel):
     endpoint_url: str | None = None
 
 
-async def _require_tenant(db: AsyncSession, tenant_id: str) -> Tenant:
+async def _require_tenant(
+    db: AsyncSession,
+    tenant_id: str,
+    actor: ActorContext | None = None,
+) -> Tenant:
+    if actor is not None:
+        authorize_tenant_access(actor, tenant_id)
     res = await db.execute(select(Tenant).where(Tenant.id == tenant_id))
     tenant = res.scalar_one_or_none()
     if tenant is None:
@@ -340,6 +347,7 @@ async def create_tenant(
     )
     db.add(tenant)
     await db.flush()
+    await set_rls_tenant_context(db, tenant.id)
     await append_audit_event(
         db,
         tenant_id=tenant.id,
@@ -358,10 +366,17 @@ async def create_tenant(
 
 
 @router.get("/tenants/msp-rollup")
-async def msp_rollup(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    tenants = (await db.execute(select(Tenant).order_by(Tenant.name.asc()))).scalars().all()
+async def msp_rollup(
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(require_roles("msp_admin", "platform_admin")),
+) -> dict[str, Any]:
+    stmt = select(Tenant).order_by(Tenant.name.asc())
+    if actor.tenant_id and actor.tenant_id != "*":
+        stmt = stmt.where(Tenant.id == actor.tenant_id)
+    tenants = (await db.execute(stmt)).scalars().all()
     items: list[dict[str, Any]] = []
     for t in tenants:
+        await set_rls_tenant_context(db, t.id)
         drifts = list(
             (await db.execute(select(DriftFinding).where(DriftFinding.tenant_id == t.id)))
             .scalars()
@@ -401,8 +416,9 @@ async def overview(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> dict[str, Any]:
-    tenant = await _require_tenant(db, tenant_id)
+    tenant = await _require_tenant(db, tenant_id, actor)
     nodes, edges = await get_tenant_graph(db, tenant_id)
     sim = simulate_attack_paths(nodes, edges, limit=5)
     drifts = list(
@@ -427,7 +443,7 @@ async def overview(
         .all()
     )
     posture = compute_compliance_posture(drifts)
-    audit_status = await verify_audit_chain(db)
+    audit_status = await verify_audit_chain(db, tenant_id=tenant_id)
     return {
         "tenant": {
             "id": tenant.id,
@@ -455,8 +471,9 @@ async def overview(
 async def get_graph(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> dict[str, Any]:
-    await _require_tenant(db, tenant_id)
+    await _require_tenant(db, tenant_id, actor)
     nodes, edges = await get_tenant_graph(db, tenant_id)
     return {
         "nodes": [
@@ -495,7 +512,7 @@ async def create_node(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> dict[str, Any]:
-    await _require_tenant(db, req.tenant_id)
+    await _require_tenant(db, req.tenant_id, actor)
     try:
         node = await upsert_node(
             db,
@@ -530,7 +547,7 @@ async def create_edge(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> dict[str, Any]:
-    await _require_tenant(db, req.tenant_id)
+    await _require_tenant(db, req.tenant_id, actor)
     try:
         edge = await upsert_edge(
             db,
@@ -561,8 +578,9 @@ async def search_graph(
     q: str = Query(..., min_length=1),
     limit: int = Query(8, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> dict[str, Any]:
-    await _require_tenant(db, tenant_id)
+    await _require_tenant(db, tenant_id, actor)
     results = await semantic_search_nodes(db, tenant_id, q, limit=limit)
     return {"query": q, "results": results}
 
@@ -571,8 +589,9 @@ async def search_graph(
 async def run_simulation(
     req: SimulateRequest,
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> dict[str, Any]:
-    await _require_tenant(db, req.tenant_id)
+    await _require_tenant(db, req.tenant_id, actor)
     nodes, edges = await get_tenant_graph(db, req.tenant_id)
     sim = simulate_attack_paths(
         nodes, edges, entry_node_id=req.entry_node_id, max_hops=req.max_hops, limit=req.limit
@@ -596,9 +615,10 @@ async def run_simulation(
 async def run_what_if_simulation(
     req: WhatIfSimulateRequest,
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> dict[str, Any]:
     """Counterfactual What-If simulation quantifying blast-radius drop for proposed mitigations."""
-    await _require_tenant(db, req.tenant_id)
+    await _require_tenant(db, req.tenant_id, actor)
     nodes, edges = await get_tenant_graph(db, req.tenant_id)
     return simulate_what_if_remediation(
         nodes,
@@ -615,7 +635,9 @@ async def run_what_if_simulation(
 async def list_attack_paths(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> list[dict[str, Any]]:
+    await _require_tenant(db, tenant_id, actor)
     rows = (
         (
             await db.execute(
@@ -645,7 +667,9 @@ async def list_attack_paths(
 async def list_investigations(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> list[dict[str, Any]]:
+    await _require_tenant(db, tenant_id, actor)
     rows = (
         (
             await db.execute(
@@ -680,7 +704,7 @@ async def run_investigation(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> dict[str, Any]:
-    tenant = await _require_tenant(db, req.tenant_id)
+    tenant = await _require_tenant(db, req.tenant_id, actor)
     nodes, edges = await get_tenant_graph(db, req.tenant_id)
     result = await run_five_agent_investigation(
         settings=settings,
@@ -730,7 +754,7 @@ async def run_drift_scan(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> dict[str, Any]:
-    await _require_tenant(db, req.tenant_id)
+    await _require_tenant(db, req.tenant_id, actor)
     nodes, edges = await get_tenant_graph(db, req.tenant_id)
     custom_policies = list(
         (
@@ -788,7 +812,9 @@ async def run_drift_scan(
 async def list_drift_findings(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> list[dict[str, Any]]:
+    await _require_tenant(db, tenant_id, actor)
     rows = (
         (
             await db.execute(
@@ -820,7 +846,9 @@ async def list_drift_findings(
 async def list_patches(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> list[dict[str, Any]]:
+    await _require_tenant(db, tenant_id, actor)
     rows = (
         (
             await db.execute(
@@ -858,7 +886,7 @@ async def create_patch(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> dict[str, Any]:
-    await _require_tenant(db, req.tenant_id)
+    await _require_tenant(db, req.tenant_id, actor)
     try:
         synthesized = synthesize_patch(
             patch_kind=req.patch_kind,
@@ -906,15 +934,23 @@ async def create_patch(
 @router.post("/patches/{patch_id}/dispatch")
 async def dispatch_patch(
     patch_id: str,
+    tenant_id: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
     actor: ActorContext = Depends(require_roles("sec_approver", "msp_admin", "platform_admin")),
 ) -> dict[str, Any]:
     """Dispatch a dry-run patch ONLY after HITL approval (returns HTTP 409 otherwise)."""
+    scoped_tid = tenant_id or (
+        actor.tenant_id if actor.tenant_id and actor.tenant_id != "*" else None
+    )
+    if scoped_tid:
+        await _require_tenant(db, scoped_tid, actor)
     patch = (
         await db.execute(select(RemediationPatch).where(RemediationPatch.id == patch_id))
     ).scalar_one_or_none()
     if patch is None:
         raise HTTPException(status_code=404, detail="Patch not found")
+    authorize_tenant_access(actor, patch.tenant_id)
+    await set_rls_tenant_context(db, patch.tenant_id)
     if patch.status != "approved":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -944,7 +980,9 @@ async def dispatch_patch(
 async def list_approvals(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> list[dict[str, Any]]:
+    await _require_tenant(db, tenant_id, actor)
     rows = (
         (
             await db.execute(
@@ -976,15 +1014,23 @@ async def list_approvals(
 async def decide_approval(
     approval_id: str,
     req: ApprovalDecision,
+    tenant_id: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
     actor: ActorContext = Depends(require_roles("sec_approver", "msp_admin", "platform_admin")),
 ) -> dict[str, Any]:
+    scoped_tid = tenant_id or (
+        actor.tenant_id if actor.tenant_id and actor.tenant_id != "*" else None
+    )
+    if scoped_tid:
+        await _require_tenant(db, scoped_tid, actor)
     approval = (
         await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == approval_id))
     ).scalar_one_or_none()
     if approval is None:
         raise HTTPException(status_code=404, detail="Approval request not found")
+    authorize_tenant_access(actor, approval.tenant_id)
+    await set_rls_tenant_context(db, approval.tenant_id)
     if approval.status != "pending":
         raise HTTPException(status_code=409, detail=f"Approval already decided: {approval.status}")
 
@@ -1018,8 +1064,9 @@ async def decide_approval(
 async def compliance_posture(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> dict[str, Any]:
-    await _require_tenant(db, tenant_id)
+    await _require_tenant(db, tenant_id, actor)
     drifts = list(
         (await db.execute(select(DriftFinding).where(DriftFinding.tenant_id == tenant_id)))
         .scalars()
@@ -1033,8 +1080,9 @@ async def evidence_bundle(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> dict[str, Any]:
-    tenant = await _require_tenant(db, tenant_id)
+    tenant = await _require_tenant(db, tenant_id, actor)
     drifts = list(
         (await db.execute(select(DriftFinding).where(DriftFinding.tenant_id == tenant_id)))
         .scalars()
@@ -1052,7 +1100,7 @@ async def evidence_bundle(
     graph_digest = (
         snap.sha256_digest if snap else (await capture_snapshot(db, tenant_id)).sha256_digest
     )
-    audit = await verify_audit_chain(db)
+    audit = await verify_audit_chain(db, tenant_id=tenant_id)
     await db.commit()
     return compile_signed_evidence_bundle(
         tenant_slug=tenant.slug,
@@ -1080,11 +1128,11 @@ async def connectors(settings: Settings = Depends(get_settings)) -> list[dict[st
 async def get_connector_credentials(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
-    _actor: ActorContext = Depends(
+    actor: ActorContext = Depends(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> list[dict[str, Any]]:
-    await _require_tenant(db, tenant_id)
+    await _require_tenant(db, tenant_id, actor)
     return await list_connector_credentials(db, tenant_id)
 
 
@@ -1096,7 +1144,7 @@ async def save_connector_credential(
     settings: Settings = Depends(get_settings),
     actor: ActorContext = Depends(require_roles("sec_approver", "msp_admin", "platform_admin")),
 ) -> dict[str, Any]:
-    tenant = await _require_tenant(db, req.tenant_id)
+    tenant = await _require_tenant(db, req.tenant_id, actor)
     try:
         return await upsert_connector_credential(
             db,
@@ -1121,7 +1169,7 @@ async def connector_sync(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> dict[str, Any]:
-    tenant = await _require_tenant(db, req.tenant_id)
+    tenant = await _require_tenant(db, req.tenant_id, actor)
     try:
         return await sync_connector(
             db,
@@ -1144,7 +1192,7 @@ async def ingest_sarif(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> dict[str, Any]:
-    tenant = await _require_tenant(db, req.tenant_id)
+    tenant = await _require_tenant(db, req.tenant_id, actor)
     try:
         res = await ingest_sarif_report(
             db,
@@ -1169,7 +1217,7 @@ async def ingest_cloud_iam(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> dict[str, Any]:
-    tenant = await _require_tenant(db, req.tenant_id)
+    tenant = await _require_tenant(db, req.tenant_id, actor)
     try:
         res = await ingest_cloud_iam_snapshot(
             db,
@@ -1201,7 +1249,7 @@ async def pull_external_collector(
             status_code=400,
             detail=f"Unsupported pull collector '{prov}'. Expected: {sorted(PULL_PROVIDERS)}",
         )
-    tenant = await _require_tenant(db, req.tenant_id)
+    tenant = await _require_tenant(db, req.tenant_id, actor)
     try:
         if prov == "github":
             res = await pull_github_security(
@@ -1241,8 +1289,9 @@ async def pull_external_collector(
 async def list_policies(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> list[dict[str, Any]]:
-    await _require_tenant(db, tenant_id)
+    await _require_tenant(db, tenant_id, actor)
     rows = (
         (
             await db.execute(
@@ -1280,7 +1329,7 @@ async def create_policy(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> dict[str, Any]:
-    await _require_tenant(db, req.tenant_id)
+    await _require_tenant(db, req.tenant_id, actor)
     try:
         validate_policy_spec(
             target_type=req.target_type,
@@ -1342,20 +1391,28 @@ async def create_policy(
 @router.delete("/policies/{policy_id}")
 async def delete_policy(
     policy_id: str,
+    tenant_id: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
     actor: ActorContext = Depends(require_roles("sec_approver", "msp_admin", "platform_admin")),
 ) -> dict[str, str]:
+    scoped_tid = tenant_id or (
+        actor.tenant_id if actor.tenant_id and actor.tenant_id != "*" else None
+    )
+    if scoped_tid:
+        await _require_tenant(db, scoped_tid, actor)
     policy = (
         await db.execute(select(DriftPolicy).where(DriftPolicy.id == policy_id))
     ).scalar_one_or_none()
     if policy is None:
         raise HTTPException(status_code=404, detail="Policy not found")
-    tenant_id = policy.tenant_id
+    authorize_tenant_access(actor, policy.tenant_id)
+    await set_rls_tenant_context(db, policy.tenant_id)
+    pol_tenant_id = policy.tenant_id
     rule_id = policy.rule_id
     await db.delete(policy)
     await append_audit_event(
         db,
-        tenant_id=tenant_id,
+        tenant_id=pol_tenant_id,
         event_type="policy.deleted",
         actor_id=actor.actor_id,
         payload={"policy_id": policy_id, "rule_id": rule_id},
@@ -1369,9 +1426,10 @@ async def export_sarif(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> dict[str, Any]:
     """Export open drift findings & reachable attack paths as SARIF 2.1.0 for CI / Code Scanning."""
-    tenant = await _require_tenant(db, tenant_id)
+    tenant = await _require_tenant(db, tenant_id, actor)
     findings = list(
         (await db.execute(select(DriftFinding).where(DriftFinding.tenant_id == tenant_id)))
         .scalars()
@@ -1393,9 +1451,10 @@ async def stream_events(
     max_events: int | None = Query(None, ge=1, le=50),
     replay_recent: bool = Query(True),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> StreamingResponse:
     """Real-time Server-Sent Events (SSE) stream of tenant security brain activity."""
-    await _require_tenant(db, tenant_id)
+    await _require_tenant(db, tenant_id, actor)
     return StreamingResponse(
         event_bus.subscribe(
             tenant_id,
@@ -1412,8 +1471,9 @@ async def recent_events(
     tenant_id: str = Query(...),
     limit: int = Query(20, ge=1, le=50),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> dict[str, Any]:
-    await _require_tenant(db, tenant_id)
+    await _require_tenant(db, tenant_id, actor)
     return {"tenant_id": tenant_id, "events": event_bus.recent(tenant_id, limit=limit)}
 
 
@@ -1421,11 +1481,11 @@ async def recent_events(
 async def get_alert_channels(
     tenant_id: str = Query(...),
     db: AsyncSession = Depends(get_db),
-    _actor: ActorContext = Depends(
+    actor: ActorContext = Depends(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> list[dict[str, Any]]:
-    await _require_tenant(db, tenant_id)
+    await _require_tenant(db, tenant_id, actor)
     return await list_alert_channels(db, tenant_id)
 
 
@@ -1436,7 +1496,7 @@ async def create_alert_channel(
     settings: Settings = Depends(get_settings),
     actor: ActorContext = Depends(require_roles("sec_approver", "msp_admin", "platform_admin")),
 ) -> dict[str, Any]:
-    await _require_tenant(db, req.tenant_id)
+    await _require_tenant(db, req.tenant_id, actor)
     try:
         return await upsert_alert_channel(
             db,
@@ -1462,7 +1522,7 @@ async def dispatch_alerts(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> dict[str, Any]:
-    tenant = await _require_tenant(db, req.tenant_id)
+    tenant = await _require_tenant(db, req.tenant_id, actor)
     return await dispatch_outbound_alerts(
         db,
         settings=settings,
@@ -1520,10 +1580,15 @@ async def webhook_github(
 async def list_audit_events(
     tenant_id: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
 ) -> list[dict[str, Any]]:
+    effective_tid = tenant_id or (
+        actor.tenant_id if actor.tenant_id and actor.tenant_id != "*" else None
+    )
     stmt = select(AuditEvent).order_by(AuditEvent.seq.desc()).limit(100)
-    if tenant_id:
-        stmt = stmt.where(AuditEvent.tenant_id == tenant_id)
+    if effective_tid:
+        await _require_tenant(db, effective_tid, actor)
+        stmt = stmt.where(AuditEvent.tenant_id == effective_tid)
     rows = (await db.execute(stmt)).scalars().all()
     return [
         {
@@ -1540,8 +1605,17 @@ async def list_audit_events(
 
 
 @router.get("/audit/verify")
-async def audit_verify(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    return await verify_audit_chain(db)
+async def audit_verify(
+    tenant_id: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
+) -> dict[str, Any]:
+    effective_tid = tenant_id or (
+        actor.tenant_id if actor.tenant_id and actor.tenant_id != "*" else None
+    )
+    if effective_tid:
+        await _require_tenant(db, effective_tid, actor)
+    return await verify_audit_chain(db, tenant_id=effective_tid)
 
 
 @router.post("/pii/redact")

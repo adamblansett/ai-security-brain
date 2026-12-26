@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -318,6 +318,8 @@ export default function App() {
   const [alertName, setAlertName] = useState("secops-slack");
   const [alertType, setAlertType] = useState("slack");
   const [alertWebhookUrl, setAlertWebhookUrl] = useState("https://hooks.slack.com/services/T000/B000/XXXX");
+  const selectedTenantIdRef = useRef<string>(selectedTenantId);
+  selectedTenantIdRef.current = selectedTenantId;
 
   const loadTenants = useCallback(async () => {
     const [tRes, rRes, cRes] = await Promise.all([
@@ -354,6 +356,7 @@ export default function App() {
       fetch(`/api/v1/policies?tenant_id=${tid}`).then((r) => (r.ok ? r.json() : [])),
       fetch(`/api/v1/alerts/channels?tenant_id=${tid}`).then((r) => (r.ok ? r.json() : [])),
     ]);
+    if (selectedTenantIdRef.current !== tid) return;
     setOverview(ov);
     setNodes(gr.nodes || []);
     setEdges(gr.edges || []);
@@ -373,6 +376,14 @@ export default function App() {
   }, [loadTenants]);
 
   useEffect(() => {
+    setSelectedNodeId(null);
+    setSimResult(null);
+    setWhatIfResult(null);
+    setWhatIfTargetLabel("");
+    setSarifExportJson("");
+    setBundleJson("");
+    setBundleStatus("");
+    setLiveEvents([]);
     if (selectedTenantId) void loadTenantData(selectedTenantId);
   }, [selectedTenantId, loadTenantData]);
 
@@ -448,9 +459,11 @@ export default function App() {
 
   const handleExportSarif = async () => {
     if (!selectedTenantId) return;
-    const res = await fetch(`/api/v1/export/sarif?tenant_id=${selectedTenantId}`);
+    const requestTenantId = selectedTenantId;
+    const res = await fetch(`/api/v1/export/sarif?tenant_id=${requestTenantId}`);
     if (!res.ok) return;
     const data = await res.json();
+    if (selectedTenantIdRef.current !== requestTenantId) return;
     setSarifExportJson(JSON.stringify(data, null, 2));
     setStatusMsg(`Exported SARIF 2.1.0 report with ${data.runs?.[0]?.results?.length ?? 0} result(s).`);
   };
@@ -556,26 +569,30 @@ export default function App() {
 
   const handleSimulate = async () => {
     if (!selectedTenantId) return;
+    const requestTenantId = selectedTenantId;
     const res = await fetch("/api/v1/attack-paths/simulate", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ tenant_id: selectedTenantId, max_hops: 6 }),
+      body: JSON.stringify({ tenant_id: requestTenantId, max_hops: 6 }),
     });
     if (res.ok) {
       const data: AttackPathResult = await res.json();
+      if (selectedTenantIdRef.current !== requestTenantId) return;
       setSimResult(data);
       setWhatIfResult(null);
+      setWhatIfTargetLabel("");
       setStatusMsg(`Simulated ${data.paths_found} attack path(s); peak score ${data.max_score}/100.`);
     }
   };
 
   const handleWhatIf = async (opts: { nodeId?: string; edgeId?: string; label: string }) => {
     if (!selectedTenantId) return;
+    const requestTenantId = selectedTenantId;
     const res = await fetch("/api/v1/attack-paths/what-if", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        tenant_id: selectedTenantId,
+        tenant_id: requestTenantId,
         harden_node_ids: opts.nodeId ? [opts.nodeId] : [],
         remove_edge_ids: opts.edgeId ? [opts.edgeId] : [],
         max_hops: 6,
@@ -583,6 +600,7 @@ export default function App() {
     });
     if (res.ok) {
       const data: WhatIfResult = await res.json();
+      if (selectedTenantIdRef.current !== requestTenantId) return;
       setWhatIfResult(data);
       setWhatIfTargetLabel(opts.label);
       setStatusMsg(

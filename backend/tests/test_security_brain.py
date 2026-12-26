@@ -714,3 +714,310 @@ async def test_custom_policy_as_code_sarif_export_sse_and_alerting(client: Async
     assert audit["valid"] is True
 
 
+async def test_pr1_tenant_auth_https_and_what_if_auth(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.core.config import get_settings
+    from app.core.security import issue_token
+
+    await client.post("/api/v1/seed/demo")
+    tenants = (await client.get("/api/v1/tenants")).json()
+    tid_a, tid_b = tenants[0]["id"], tenants[1]["id"]
+    secret = get_settings().auth_secret_key
+
+    # 1. Tenant-A scoped token MUST be rejected (403) when targeting Tenant B
+    token_a = issue_token("approver-a", "sec_approver", secret, tenant_id=tid_a)
+    auth_a = {"Authorization": f"Bearer {token_a}"}
+
+    cross_cred = await client.post(
+        "/api/v1/connectors/ai-soc-analyst/credentials",
+        headers=auth_a,
+        json={
+            "tenant_id": tid_b,
+            "api_token": "cross-tenant-secret-1234",
+            "endpoint_url": "https://soc.example.com",
+        },
+    )
+    assert cross_cred.status_code == 403
+
+    cross_whatif = await client.post(
+        "/api/v1/attack-paths/what-if",
+        headers=auth_a,
+        json={"tenant_id": tid_b},
+    )
+    assert cross_whatif.status_code == 403
+
+    # 2. Public plaintext HTTP URL rejected when vaulting credentials
+    bad_http = await client.post(
+        "/api/v1/connectors/ai-soc-analyst/credentials",
+        headers=auth_a,
+        json={
+            "tenant_id": tid_a,
+            "api_token": "valid-secret-token-9999",
+            "endpoint_url": "http://soc.example.com",
+        },
+    )
+    assert bad_http.status_code == 400
+    assert "HTTPS" in bad_http.json()["detail"]
+
+    ok_https = await client.post(
+        "/api/v1/connectors/ai-soc-analyst/credentials",
+        headers=auth_a,
+        json={
+            "tenant_id": tid_a,
+            "api_token": "valid-secret-token-9999",
+            "endpoint_url": "https://soc.example.com",
+        },
+    )
+    assert ok_https.status_code == 201
+
+    # 3. With AUTH_REQUIRE_TOKEN=true, unauthenticated What-If returns 401
+    monkeypatch.setenv("AUTH_REQUIRE_TOKEN", "true")
+    get_settings.cache_clear()
+    try:
+        unauth_whatif = await client.post(
+            "/api/v1/attack-paths/what-if",
+            json={"tenant_id": tid_a},
+        )
+        assert unauth_whatif.status_code == 401
+
+        auth_ok_whatif = await client.post(
+            "/api/v1/attack-paths/what-if",
+            headers=auth_a,
+            json={"tenant_id": tid_a},
+        )
+        assert auth_ok_whatif.status_code == 200
+    finally:
+        monkeypatch.setenv("AUTH_REQUIRE_TOKEN", "false")
+        get_settings.cache_clear()
+
+
+async def test_pr1_sarif_and_iam_reconciliation_and_what_if_precision(
+    client: AsyncClient,
+) -> None:
+    await client.post("/api/v1/seed/demo")
+    tenants = (await client.get("/api/v1/tenants")).json()
+    ent_id = next(t["id"] for t in tenants if t["slug"] == "acme-health-vpc")
+    graph_before = (await client.get(f"/api/v1/graph?tenant_id={ent_id}")).json()
+    crown_node = next(n for n in graph_before["nodes"] if n["crown_jewel"])
+
+    # 1. SARIF: ruleIndex resolution, artifact index resolution, no secret message leak,
+    #    no CVE-with-"password" false positive, owner-qualified repo URI, & intact crown jewel
+    sarif_acme = {
+        "version": "2.1.0",
+        "runs": [
+            {
+                "versionControlProvenance": [
+                    {"repositoryUri": "https://github.com/acme/api.git"}
+                ],
+                "artifacts": [
+                    {"location": {"uri": "src/auth.py"}},
+                    {"location": {"uri": "src/payments.py"}},
+                ],
+                "tool": {
+                    "driver": {
+                        "name": "CodeQL",
+                        "rules": [
+                            {
+                                "id": "CVE-2026-8888",
+                                "shortDescription": {"text": "Password-authentication bypass"},
+                                "properties": {"security-severity": "8.2", "tags": ["security"]},
+                            },
+                            {
+                                "id": "hardcoded-api-key",
+                                "shortDescription": {"text": "Hardcoded API key"},
+                                "properties": {"security-severity": "9.6", "tags": ["secret"]},
+                            },
+                        ],
+                    }
+                },
+                "results": [
+                    {
+                        "ruleIndex": 0,
+                        "level": "error",
+                        "message": {"text": "Password token bypass allows unauthenticated login"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"index": 0},
+                                    "region": {"startLine": 10},
+                                }
+                            }
+                        ],
+                    },
+                    {
+                        "ruleIndex": 1,
+                        "level": "error",
+                        "message": {"text": "Matched literal secret sk_live_SUPERSECRET_9999"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"index": 1},
+                                    "region": {"startLine": 10},
+                                }
+                            }
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+    resp_acme = await client.post(
+        "/api/v1/ingest/sarif",
+        json={
+            "tenant_id": ent_id,
+            "target_external_key": crown_node["external_key"],
+            "sarif": sarif_acme,
+        },
+    )
+    assert resp_acme.status_code == 200
+    body_acme = resp_acme.json()
+    assert body_acme["repo"] == "acme/api"
+    assert body_acme["secrets_detected"] == 1
+    assert body_acme["vulnerabilities_detected"] == 1
+
+    # Vendor repo with same basename must not collide with acme/api
+    sarif_vendor = {
+        "version": "2.1.0",
+        "runs": [
+            {
+                "versionControlProvenance": [
+                    {"repositoryUri": "https://github.com/vendor/api.git"}
+                ],
+                "tool": {"driver": {"name": "Semgrep", "rules": []}},
+                "results": [
+                    {
+                        "ruleId": "vendor.sqli",
+                        "level": "warning",
+                        "message": {"text": "SQLi"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": "app.py"},
+                                    "region": {"startLine": 5},
+                                }
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    resp_vendor = await client.post(
+        "/api/v1/ingest/sarif", json={"tenant_id": ent_id, "sarif": sarif_vendor}
+    )
+    assert resp_vendor.status_code == 200
+    assert resp_vendor.json()["repo"] == "vendor/api"
+
+    graph_after = (await client.get(f"/api/v1/graph?tenant_id={ent_id}")).json()
+    # Existing crown jewel preserved untouched
+    crown_after = next(
+        n for n in graph_after["nodes"] if n["external_key"] == crown_node["external_key"]
+    )
+    assert crown_after["crown_jewel"] is True
+    assert crown_after["node_kind"] == crown_node["node_kind"]
+    # Matched secret string NEVER copied into plaintext node labels
+    assert all("sk_live_SUPERSECRET_9999" not in n["label"] for n in graph_after["nodes"])
+    # Distinct owner-qualified repo nodes exist
+    repo_labels = {n["label"] for n in graph_after["nodes"] if n["node_kind"] == "repo"}
+    assert {"acme/api", "vendor/api"}.issubset(repo_labels)
+
+    # 2. Cloud IAM: public PII data_store emits BRAIN-IAM-001, and revoking roles removes edges
+    iam_v1 = await client.post(
+        "/api/v1/ingest/cloud-iam",
+        json={
+            "tenant_id": ent_id,
+            "snapshot": {
+                "provider": "gcp",
+                "identities": [
+                    {"id": "bot-1", "mfa_enabled": False, "roles": ["gcp-admin"]},
+                ],
+                "roles": [
+                    {"id": "gcp-admin", "admin": True, "resources": ["gcs-pii"]},
+                ],
+                "resources": [
+                    {
+                        "id": "gcs-pii",
+                        "label": "gs://acme-pii-public",
+                        "public_access": True,
+                        "contains_pii": True,
+                        "crown_jewel": True,
+                    }
+                ],
+            },
+        },
+    )
+    assert iam_v1.status_code == 200
+    assert iam_v1.json()["edges_upserted"] == 2
+
+    scan = (await client.post("/api/v1/drift/scan", json={"tenant_id": ent_id})).json()
+    assert any(
+        f["rule_id"] == "BRAIN-IAM-001" and "gs://acme-pii-public" in f["title"]
+        for f in scan["findings"]
+    )
+
+    # Re-ingest with roles revoked -> stale CAN_ASSUME edge MUST be removed
+    iam_v2 = await client.post(
+        "/api/v1/ingest/cloud-iam",
+        json={
+            "tenant_id": ent_id,
+            "snapshot": {
+                "provider": "gcp",
+                "identities": [{"id": "bot-1", "mfa_enabled": True, "roles": []}],
+                "roles": [{"id": "gcp-admin", "admin": True, "resources": ["gcs-pii"]}],
+                "resources": [
+                    {
+                        "id": "gcs-pii",
+                        "label": "gs://acme-pii-public",
+                        "public_access": True,
+                        "contains_pii": True,
+                        "crown_jewel": True,
+                    }
+                ],
+            },
+        },
+    )
+    assert iam_v2.status_code == 200
+    assert iam_v2.json()["edges_removed"] == 1
+
+    # 3. What-If precision:
+    #    (a) hardening an explicitly selected entry yields 0 paths (no auto-discovery fallback)
+    #    (b) remaining directly internet-exposed crown jewel prevents crown_jewels_fully_isolated
+    graph_now = (await client.get(f"/api/v1/graph?tenant_id={ent_id}")).json()
+    public_cj = next(
+        n for n in graph_now["nodes"] if n["label"] == "gs://acme-pii-public"
+    )
+    entry_node = next(
+        n for n in graph_now["nodes"] if n["node_kind"] == "role" and n["label"] == "gcp-admin"
+    )
+    # Harden the explicitly chosen entry_node
+    hardened_entry_sim = (
+        await client.post(
+            "/api/v1/attack-paths/what-if",
+            json={
+                "tenant_id": ent_id,
+                "entry_node_id": entry_node["id"],
+                "harden_node_ids": [entry_node["id"]],
+            },
+        )
+    ).json()
+    assert hardened_entry_sim["baseline"]["paths_found"] >= 1
+    assert hardened_entry_sim["projected"]["paths_found"] == 0
+    # gs://acme-pii-public is STILL internet_exposed=True & crown_jewel=True!
+    assert hardened_entry_sim["crown_jewels_fully_isolated"] is False
+    # Hardening the directly exposed crown jewel too achieves full isolation for this entry
+    fully_iso_sim = (
+        await client.post(
+            "/api/v1/attack-paths/what-if",
+            json={
+                "tenant_id": ent_id,
+                "entry_node_id": entry_node["id"],
+                "harden_node_ids": [entry_node["id"], public_cj["id"]],
+            },
+        )
+    ).json()
+    assert fully_iso_sim["projected"]["paths_found"] == 0
+    assert fully_iso_sim["crown_jewels_fully_isolated"] is True
+
+
+
