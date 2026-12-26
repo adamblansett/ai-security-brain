@@ -38,7 +38,10 @@ def evaluate_graph_drift(nodes: list[GraphNode], edges: list[GraphEdge]) -> list
                     "diff_payload": {"field": "active", "current": True, "expected": False},
                 }
             )
-        if node.node_kind == "cloud_resource" and attrs.get("public_access") is True:
+        if (
+            node.node_kind in {"cloud_resource", "data_store"}
+            and attrs.get("public_access") is True
+        ):
             findings.append(
                 {
                     "domain": "cloud_iam",

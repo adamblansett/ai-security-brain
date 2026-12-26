@@ -71,7 +71,9 @@ async def pull_github_security(
 
     if not dry_run and token:
         safe_base = validate_outbound_url(
-            base_url, allow_local_orchestrator=settings.allow_local_orchestrator_urls
+            base_url,
+            allow_local_orchestrator=settings.allow_local_orchestrator_urls,
+            require_https_for_remote=True,
         )
         headers = {
             "Authorization": f"Bearer {token}",
@@ -266,7 +268,9 @@ async def pull_aws_iam(
 
     if not dry_run and endpoint and token:
         safe_url = validate_outbound_url(
-            endpoint, allow_local_orchestrator=settings.allow_local_orchestrator_urls
+            endpoint,
+            allow_local_orchestrator=settings.allow_local_orchestrator_urls,
+            require_https_for_remote=True,
         )
         mode = "live_pull"
         async with httpx.AsyncClient(timeout=8.0, transport=transport) as client:
@@ -306,7 +310,9 @@ async def pull_okta_scim(
 
     if not dry_run and endpoint and token:
         safe_base = validate_outbound_url(
-            endpoint.rstrip("/"), allow_local_orchestrator=settings.allow_local_orchestrator_urls
+            endpoint.rstrip("/"),
+            allow_local_orchestrator=settings.allow_local_orchestrator_urls,
+            require_https_for_remote=True,
         )
         mode = "live_pull"
         async with httpx.AsyncClient(timeout=8.0, transport=transport) as client:

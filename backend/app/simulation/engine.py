@@ -39,7 +39,7 @@ def simulate_attack_paths(
     *,
     entry_node_id: str | None = None,
     max_hops: int = 6,
-    limit: int = 10,
+    limit: int | None = 10,
 ) -> dict[str, Any]:
     """Compute ranked multi-hop paths from exposed/alert entries to crown jewels."""
     node_by_id: dict[str, GraphNode] = {n.id: n for n in nodes}
@@ -129,7 +129,7 @@ def simulate_attack_paths(
                     )
 
     paths.sort(key=lambda p: p["composite_score"], reverse=True)
-    top_paths = paths[:limit]
+    top_paths = paths if limit is None else paths[:limit]
 
     choke_points: list[dict[str, Any]] = []
     total_paths = max(1, len(paths))
@@ -181,8 +181,10 @@ def simulate_what_if_remediation(
     removed_edges = set(remove_edge_ids or [])
     hardened_nodes = set(harden_node_ids or [])
 
+    # Compute complete path sets before applying the display limit so reroute metrics
+    # never miss paths outside a truncated top-N slice.
     baseline = simulate_attack_paths(
-        nodes, edges, entry_node_id=entry_node_id, max_hops=max_hops, limit=limit
+        nodes, edges, entry_node_id=entry_node_id, max_hops=max_hops, limit=None
     )
 
     filtered_nodes: list[GraphNode] = [n for n in nodes if n.id not in hardened_nodes]
@@ -194,12 +196,14 @@ def simulate_what_if_remediation(
         and e.target_id not in hardened_nodes
     ]
 
+    # Preserve an explicitly selected entry_node_id even if hardened so the projection
+    # reports elimination of that entry's paths rather than switching to auto-discovery.
     projected = simulate_attack_paths(
         filtered_nodes,
         filtered_edges,
-        entry_node_id=entry_node_id if entry_node_id not in hardened_nodes else None,
+        entry_node_id=entry_node_id,
         max_hops=max_hops,
-        limit=limit,
+        limit=None,
     )
 
     base_paths = int(baseline["paths_found"])
@@ -221,6 +225,18 @@ def simulate_what_if_remediation(
     )
     score_delta = round(float(baseline["max_score"]) - float(projected["max_score"]), 1)
 
+    # Zero multi-hop paths does not imply isolation if any remaining crown jewel is
+    # directly internet-exposed (zero-hop access).
+    remaining_direct_crown_jewels = any(
+        n.crown_jewel and n.internet_exposed for n in filtered_nodes
+    )
+    had_direct_crown_jewels = any(n.crown_jewel and n.internet_exposed for n in nodes)
+    fully_isolated = (
+        proj_paths == 0
+        and not remaining_direct_crown_jewels
+        and (base_paths > 0 or had_direct_crown_jewels)
+    )
+
     return {
         "removed_edge_ids": sorted(removed_edges),
         "hardened_node_ids": sorted(hardened_nodes),
@@ -232,13 +248,13 @@ def simulate_what_if_remediation(
         "projected": {
             "paths_found": proj_paths,
             "max_score": projected["max_score"],
-            "attack_paths": projected["attack_paths"],
+            "attack_paths": projected["attack_paths"][:limit],
             "choke_points": projected["choke_points"][:5],
         },
         "eliminated_paths": eliminated_paths,
         "rerouted_paths": rerouted_paths,
         "blast_radius_reduction_pct": blast_radius_reduction_pct,
         "peak_score_delta": score_delta,
-        "crown_jewels_fully_isolated": proj_paths == 0 and base_paths > 0,
+        "crown_jewels_fully_isolated": fully_isolated,
     }
 
