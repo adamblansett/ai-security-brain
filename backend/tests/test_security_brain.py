@@ -291,3 +291,209 @@ async def test_connector_sync_and_hmac_webhooks(client: AsyncClient) -> None:
 
     audit = (await client.get("/api/v1/audit/verify")).json()
     assert audit["valid"] is True
+
+
+async def test_what_if_remediation_simulator(client: AsyncClient) -> None:
+    await client.post("/api/v1/seed/demo")
+    tenants = (await client.get("/api/v1/tenants")).json()
+    ent_id = next(t["id"] for t in tenants if t["slug"] == "acme-health-vpc")
+
+    base = (await client.post("/api/v1/attack-paths/simulate", json={"tenant_id": ent_id})).json()
+    assert base["paths_found"] >= 2
+
+    # 1. Removing a redundant choke edge forces higher-cost rerouting or eliminates paths
+    edge_choke = next(cp for cp in base["choke_points"] if cp["kind"] == "edge")
+    edge_sim = (
+        await client.post(
+            "/api/v1/attack-paths/what-if",
+            json={"tenant_id": ent_id, "remove_edge_ids": [edge_choke["id"]]},
+        )
+    ).json()
+    assert edge_sim["baseline"]["paths_found"] == base["paths_found"]
+    assert edge_sim["eliminated_paths"] >= 1 or edge_sim["rerouted_paths"] >= 1
+
+    # 2. Hardening the top node choke point (ProdClusterAdminRole) eliminates paths immediately
+    node_choke = next(cp for cp in base["choke_points"] if cp["kind"] == "node")
+    node_sim = (
+        await client.post(
+            "/api/v1/attack-paths/what-if",
+            json={"tenant_id": ent_id, "harden_node_ids": [node_choke["id"]]},
+        )
+    ).json()
+    assert node_sim["eliminated_paths"] >= 2
+    assert node_sim["blast_radius_reduction_pct"] > 50.0
+
+    # 3. Hardening all choke-point nodes + public bucket fully isolates the crown jewel
+    graph = (await client.get(f"/api/v1/graph?tenant_id={ent_id}")).json()
+    bucket_id = next(n["id"] for n in graph["nodes"] if n["node_kind"] == "cloud_resource")
+    full_sim = (
+        await client.post(
+            "/api/v1/attack-paths/what-if",
+            json={"tenant_id": ent_id, "harden_node_ids": [node_choke["id"], bucket_id]},
+        )
+    ).json()
+    assert full_sim["projected"]["paths_found"] == 0
+    assert full_sim["crown_jewels_fully_isolated"] is True
+    assert full_sim["blast_radius_reduction_pct"] == 100.0
+
+
+async def test_sarif_and_cloud_iam_ingestion_and_vaulted_credentials(client: AsyncClient) -> None:
+    await client.post("/api/v1/seed/demo")
+    tenants = (await client.get("/api/v1/tenants")).json()
+    tenant_id = tenants[0]["id"]
+
+    # 1. SARIF 2.1.0 ingestion (one vulnerability + one leaked secret)
+    sarif_doc = {
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "Trivy",
+                        "rules": [
+                            {
+                                "id": "CVE-2026-1111",
+                                "shortDescription": {"text": "Remote code execution in gateway"},
+                                "properties": {"security-severity": "9.1", "tags": ["security"]},
+                            },
+                            {
+                                "id": "aws-access-key-id",
+                                "shortDescription": {"text": "Hardcoded AWS access key"},
+                                "properties": {"security-severity": "9.8", "tags": ["secret"]},
+                            },
+                        ],
+                    }
+                },
+                "results": [
+                    {
+                        "ruleId": "CVE-2026-1111",
+                        "level": "error",
+                        "message": {"text": "Critical RCE in gateway image"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": "Dockerfile"},
+                                    "region": {"startLine": 12},
+                                }
+                            }
+                        ],
+                    },
+                    {
+                        "ruleId": "aws-access-key-id",
+                        "level": "error",
+                        "message": {"text": "AWS access key detected in deploy.env"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": "deploy.env"},
+                                    "region": {"startLine": 3},
+                                }
+                            }
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+    sarif_resp = await client.post(
+        "/api/v1/ingest/sarif",
+        json={"tenant_id": tenant_id, "repo_name": "acme/core-api", "sarif": sarif_doc},
+    )
+    assert sarif_resp.status_code == 200
+    sdata = sarif_resp.json()
+    assert sdata["findings_ingested"] == 2
+    assert sdata["secrets_detected"] == 1
+    assert sdata["vulnerabilities_detected"] == 1
+    assert sdata["tools"] == ["Trivy"]
+
+    # 2. Cloud IAM snapshot ingestion feeds straight into drift & attack paths
+    iam_resp = await client.post(
+        "/api/v1/ingest/cloud-iam",
+        json={
+            "tenant_id": tenant_id,
+            "snapshot": {
+                "provider": "aws",
+                "identities": [
+                    {
+                        "id": "svc-billing-bot",
+                        "label": "Billing Automation IAM User",
+                        "mfa_enabled": False,
+                        "stale_credential": True,
+                        "privileged": True,
+                        "roles": ["billing-admin-role"],
+                    }
+                ],
+                "roles": [
+                    {
+                        "id": "billing-admin-role",
+                        "label": "AWS BillingAdminRole",
+                        "admin": True,
+                        "resources": ["s3-invoices-prod"],
+                    }
+                ],
+                "resources": [
+                    {
+                        "id": "s3-invoices-prod",
+                        "label": "s3://acme-invoices-prod",
+                        "resource_type": "s3_bucket",
+                        "public_access": True,
+                        "contains_pii": True,
+                        "crown_jewel": True,
+                    }
+                ],
+            },
+        },
+    )
+    assert iam_resp.status_code == 200
+    idata = iam_resp.json()
+    assert idata["nodes_upserted"] == 3
+    assert idata["edges_upserted"] == 2
+    assert idata["public_resources"] == 1
+    assert idata["unmfa_identities"] == 1
+
+    # Drift scan picks up the newly ingested secret and un-MFA IAM user
+    scan_resp = await client.post("/api/v1/drift/scan", json={"tenant_id": tenant_id})
+    assert scan_resp.status_code == 200
+    rule_ids = {f["rule_id"] for f in scan_resp.json()["findings"]}
+    assert "BRAIN-CI-001" in rule_ids
+    assert "BRAIN-SCIM-001" in rule_ids
+
+    # 3. Vaulted connector credentials never leak raw tokens and enforce SSRF validation
+    bad_ssrf = await client.post(
+        "/api/v1/connectors/ai-soc-analyst/credentials",
+        json={
+            "tenant_id": tenant_id,
+            "api_token": "soc-secret-token-123456",
+            "endpoint_url": "http://169.254.169.254/latest/meta-data",
+        },
+    )
+    assert bad_ssrf.status_code == 400
+
+    save_cred = await client.post(
+        "/api/v1/connectors/ai-soc-analyst/credentials",
+        json={
+            "tenant_id": tenant_id,
+            "api_token": "soc-secret-token-123456",
+            "endpoint_url": "http://127.0.0.1:9999",
+        },
+    )
+    assert save_cred.status_code == 201
+    cred_body = save_cred.json()
+    assert cred_body["vault_encrypted"] is True
+    assert "soc-secret-token-123456" not in str(cred_body)
+
+    listed = (await client.get(f"/api/v1/connectors/credentials?tenant_id={tenant_id}")).json()
+    assert len(listed) == 1
+    assert listed[0]["connector_name"] == "ai-soc-analyst"
+    assert "soc-secret-token-123456" not in str(listed)
+
+    sync_with_vault = await client.post(
+        "/api/v1/connectors/ai-soc-analyst/sync",
+        json={"tenant_id": tenant_id, "dry_run": True},
+    )
+    assert sync_with_vault.status_code == 200
+    assert sync_with_vault.json()["auth_mode"] == "vault_ready_dry_run"
+
+    audit = (await client.get("/api/v1/audit/verify")).json()
+    assert audit["valid"] is True
+

@@ -165,3 +165,80 @@ def simulate_attack_paths(
         "choke_points": choke_points,
         "max_score": top_paths[0]["composite_score"] if top_paths else 0.0,
     }
+
+
+def simulate_what_if_remediation(
+    nodes: list[GraphNode],
+    edges: list[GraphEdge],
+    *,
+    remove_edge_ids: list[str] | None = None,
+    harden_node_ids: list[str] | None = None,
+    entry_node_id: str | None = None,
+    max_hops: int = 6,
+    limit: int = 10,
+) -> dict[str, Any]:
+    """Compute exact before-vs-after attack-path blast radius if edges/nodes are remediated."""
+    removed_edges = set(remove_edge_ids or [])
+    hardened_nodes = set(harden_node_ids or [])
+
+    baseline = simulate_attack_paths(
+        nodes, edges, entry_node_id=entry_node_id, max_hops=max_hops, limit=limit
+    )
+
+    filtered_nodes: list[GraphNode] = [n for n in nodes if n.id not in hardened_nodes]
+    filtered_edges: list[GraphEdge] = [
+        e
+        for e in edges
+        if e.id not in removed_edges
+        and e.source_id not in hardened_nodes
+        and e.target_id not in hardened_nodes
+    ]
+
+    projected = simulate_attack_paths(
+        filtered_nodes,
+        filtered_edges,
+        entry_node_id=entry_node_id if entry_node_id not in hardened_nodes else None,
+        max_hops=max_hops,
+        limit=limit,
+    )
+
+    base_paths = int(baseline["paths_found"])
+    proj_paths = int(projected["paths_found"])
+    eliminated_paths = max(0, base_paths - proj_paths)
+
+    base_cost_by_pair: dict[tuple[str, str], float] = {
+        (p["entry_node_id"], p["target_node_id"]): float(p["traversal_cost"])
+        for p in baseline["attack_paths"]
+    }
+    rerouted_paths = 0
+    for p in projected["attack_paths"]:
+        pair = (p["entry_node_id"], p["target_node_id"])
+        if pair in base_cost_by_pair and float(p["traversal_cost"]) > base_cost_by_pair[pair]:
+            rerouted_paths += 1
+
+    blast_radius_reduction_pct = (
+        round((eliminated_paths / base_paths) * 100.0, 1) if base_paths > 0 else 0.0
+    )
+    score_delta = round(float(baseline["max_score"]) - float(projected["max_score"]), 1)
+
+    return {
+        "removed_edge_ids": sorted(removed_edges),
+        "hardened_node_ids": sorted(hardened_nodes),
+        "baseline": {
+            "paths_found": base_paths,
+            "max_score": baseline["max_score"],
+            "choke_points": baseline["choke_points"][:5],
+        },
+        "projected": {
+            "paths_found": proj_paths,
+            "max_score": projected["max_score"],
+            "attack_paths": projected["attack_paths"],
+            "choke_points": projected["choke_points"][:5],
+        },
+        "eliminated_paths": eliminated_paths,
+        "rerouted_paths": rerouted_paths,
+        "blast_radius_reduction_pct": blast_radius_reduction_pct,
+        "peak_score_delta": score_delta,
+        "crown_jewels_fully_isolated": proj_paths == 0 and base_paths > 0,
+    }
+

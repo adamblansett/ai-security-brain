@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     app_name: str = "AegisBrain — AI IT Security Brain"
-    app_version: str = "0.2.0"
+    app_version: str = "0.3.0"
     app_env: AppEnv = "development"
     brain_mode: BrainMode = "hybrid"
 

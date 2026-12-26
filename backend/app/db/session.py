@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -46,8 +47,19 @@ async def get_db() -> AsyncIterator[AsyncSession]:
         yield session
 
 
+async def set_rls_tenant_context(db: AsyncSession, tenant_id: str) -> None:
+    """Bind PostgreSQL session-local RLS tenant variable (no-op on SQLite dev)."""
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        await db.execute(
+            text("SELECT set_config('app.current_tenant_id', :tid, true)"),
+            {"tid": tenant_id},
+        )
+
+
 def reset_engine() -> None:
     """Reset cached engine (used by tests switching DATABASE_URL)."""
     global _engine, _session_factory
     _engine = None
     _session_factory = None
+

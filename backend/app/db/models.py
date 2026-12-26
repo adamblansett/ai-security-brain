@@ -211,3 +211,22 @@ class AuditEvent(Base):
     prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     entry_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class ConnectorCredential(Base):
+    __tablename__ = "connector_credentials"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "connector_name", name="uq_connector_cred_tenant_name"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_id)
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    connector_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    endpoint_url: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    encrypted_token: Mapped[str] = mapped_column(Text, nullable=False)
+    token_fingerprint: Mapped[str] = mapped_column(String(16), nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+

@@ -3,9 +3,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688.svg)](https://fastapi.tiangolo.com/)
-[![MCP](https://img.shields.io/badge/MCP-6%20Tools-6366F1.svg)](mcp/)
+[![MCP](https://img.shields.io/badge/MCP-8%20Tools-6366F1.svg)](mcp/)
 
-> Open-source, self-hosted **AI IT Security Brain** uniting SIEM/SOC alerts, identity & SCIM access, cloud/K8s posture, CI/CD secrets, and compliance controls into a single **PostgreSQL 16 + `pgvector` Security Knowledge Graph** with deterministic attack-path simulation, a 5-agent grounded investigation loop, dry-run auto-patching, tiered local-first LLMs, and a stdio MCP sensor mesh.
+> Open-source, self-hosted **AI IT Security Brain** uniting SIEM/SOC alerts, SARIF 2.1.0 scanner outputs, identity & SCIM access, cloud/K8s posture, CI/CD secrets, and compliance controls into a single **PostgreSQL 16 + `pgvector` Security Knowledge Graph** with deterministic attack-path & What-If simulation, a 5-agent grounded investigation loop, dry-run auto-patching, tiered local-first LLMs, and an 8-tool stdio MCP sensor mesh.
 
 **Live Interactive Simulator:** [adamblansett.com/tools/security-brain-simulator](https://adamblansett.com/tools/security-brain-simulator/) · **Case Study:** [adamblansett.com/portfolio/ai-security-brain](https://adamblansett.com/portfolio/ai-security-brain/)
 
@@ -15,8 +15,8 @@
 
 Set `BRAIN_MODE` to run AegisBrain either way—or both together:
 
-- **Mode A (`orchestrator`) — Unified Control-Plane Orchestrator:** Connects over SSRF-guarded HTTP/MCP adapters to specialist open-source platforms (`ai-soc-analyst`, `ai-it-admin`, `ai-compliance-auditor`, `ai-data-governance`, `code-audit`) to correlate cross-domain signals and dispatch `409`-gated actions back to each service.
-- **Mode B (`standalone`) — Standalone All-in-One Platform:** Self-contained graph engine, attack-path solver, drift scanner, patch synthesizer, compliance bundle exporter, multi-tenant RLS workspace, and UI with zero external repo dependencies.
+- **Mode A (`orchestrator`) — Unified Control-Plane Orchestrator:** Connects over SSRF-guarded HTTP/MCP adapters with PBKDF2 + HMAC-vaulted bearer tokens to specialist open-source platforms (`ai-soc-analyst`, `ai-it-admin`, `ai-compliance-auditor`, `ai-data-governance`, `code-audit`) to correlate cross-domain signals and dispatch `409`-gated actions back to each service.
+- **Mode B (`standalone`) — Standalone All-in-One Platform:** Self-contained graph engine, native SARIF 2.1.0 & Cloud IAM ingestion, attack-path & What-If solver, drift scanner, patch synthesizer, compliance bundle exporter, multi-tenant RLS workspace, and UI with zero external repo dependencies.
 - **Hybrid (`hybrid`, default):** Runs native collectors alongside any configured Mode A adapter URLs.
 
 ## Three Edition Profiles
@@ -31,16 +31,16 @@ One codebase adapts cleanly across three audience editions via `tenant.edition`:
 
 ## Four Core Intelligence Pillars
 
-1. **Unified Asset–Identity–Threat–Compliance Knowledge Graph (`app/graph/`):** 11 node kinds (`identity`, `role`, `asset`, `cloud_resource`, `repo`, `secret`, `alert`, `ioc`, `vulnerability`, `control`, `data_store`) and 8 edge kinds (`HAS_ACCESS`, `CAN_ASSUME`, `HOSTS`, `EXPOSES`, `VIOLATES_CONTROL`, `TRIGGERED_BY`, `CONTAINS_PII`, `DEPENDS_ON`) with deterministic SHA-256 snapshot digests and semantic vector/keyword search.
-2. **Deterministic Attack-Path Simulation & 5-Agent Investigation (`app/simulation/`, `app/agents/`):** Weighted Dijkstra/BFS traversal computes ranked paths to crown-jewel assets and high-centrality **choke points** before invoking the 5-agent grounded pipeline (`TriageAgent`, `IdentityBlastRadiusAgent`, `ThreatIntelAgent`, `ComplianceImpactAgent`, `RemediationPlannerAgent`). Every claim cites exact graph node/edge IDs and evidence hashes.
+1. **Unified Asset–Identity–Threat–Compliance Knowledge Graph (`app/graph/`, `app/ingestion/`):** 11 node kinds (`identity`, `role`, `asset`, `cloud_resource`, `repo`, `secret`, `alert`, `ioc`, `vulnerability`, `control`, `data_store`) and 8 edge kinds (`HAS_ACCESS`, `CAN_ASSUME`, `HOSTS`, `EXPOSES`, `VIOLATES_CONTROL`, `TRIGGERED_BY`, `CONTAINS_PII`, `DEPENDS_ON`) fed by native **SARIF 2.1.0** (Trivy/Semgrep/CodeQL/Gitleaks), **Cloud IAM snapshots**, and HMAC webhooks, with deterministic SHA-256 snapshot digests and semantic vector/keyword search.
+2. **Deterministic Attack-Path & What-If Simulation + 5-Agent Investigation (`app/simulation/`, `app/agents/`):** Weighted Dijkstra/BFS traversal computes ranked paths to crown-jewel assets, high-centrality **choke points**, and counterfactual **What-If blast-radius drops** before invoking the 5-agent grounded pipeline (`TriageAgent`, `IdentityBlastRadiusAgent`, `ThreatIntelAgent`, `ComplianceImpactAgent`, `RemediationPlannerAgent`). Every claim cites exact graph node/edge IDs and evidence hashes.
 3. **Continuous Posture/Drift Brain & Auto-Patch Synthesizer (`app/drift/`, `app/patches/`):** Evaluates Cloud/IAM, SaaS/SCIM, GitHub/CI, TLS, and Compliance drift, then synthesizes dry-run **Terraform HCL**, **RFC 7644 SCIM 2.0 `BulkRequest`**, **GitHub PR**, and **WAF rule** diffs with rollback plans and static safety checks (**Zero Blind Shell Execution**).
-4. **Tiered Security LLM Router, QLoRA Scaffold & MCP Sensor Mesh (`app/llm/`, `training/`, `mcp/`):** Offline deterministic `mock` mode, local-first Ollama/vLLM (`zero_egress`), and PII/secret-redacted cloud fallback (`LLM_REDACT_PII_FOR_CLOUD=true`). Includes a synthetic-data QLoRA generator (`training/`) and zero-dependency stdio MCP server (`@adamblansett/ai-security-brain-mcp`) exposing 6 tools.
+4. **Tiered Security LLM Router, QLoRA Scaffold & 8-Tool MCP Sensor Mesh (`app/llm/`, `training/`, `mcp/`):** Offline deterministic `mock` mode, local-first Ollama/vLLM (`zero_egress`), and PII/secret-redacted cloud fallback (`LLM_REDACT_PII_FOR_CLOUD=true`). Includes a synthetic-data QLoRA generator (`training/`) and zero-dependency stdio MCP server (`@adamblansett/ai-security-brain-mcp`) exposing 8 tools.
 
 ## Security & Operational Invariants
 
 - **Fail-Fast Production Validation:** `validate_production_security()` refuses startup in `APP_ENV=production` if default secrets or wildcard `*` CORS remain active.
 - **RBAC + HTTP `409` HITL Gate + Separation of Duties:** Five roles (`viewer`, `analyst`, `sec_approver`, `msp_admin`, `platform_admin`). Unapproved patch dispatch returns `HTTP 409 Conflict`, and requesters cannot self-approve when `ENFORCE_SEPARATION_OF_DUTIES=true`.
-- **Authenticated Secret Vault:** Pure-stdlib PBKDF2-HMAC-SHA256 + SHA-256 CTR + HMAC-SHA256 Encrypt-then-MAC vault for connector credentials.
+- **Authenticated Secret Vault:** Pure-stdlib PBKDF2-HMAC-SHA256 + SHA-256 CTR + HMAC-SHA256 Encrypt-then-MAC vault backing per-tenant `connector_credentials` (protected by PostgreSQL `FORCE ROW LEVEL SECURITY`).
 - **SSRF Protection:** Blocks RFC 1918, loopback, link-local, and cloud metadata (`169.254.169.254`) targets unless explicitly allowlisted for local orchestrator adapters.
 - **Tamper-Evident Audit Chain:** Append-only SHA-256 hash-chained `audit_events` verifiable via `GET /api/v1/audit/verify`.
 - **Zero Blind Shell Execution:** No arbitrary subprocess execution anywhere in `backend/app/`; hazardous shell patterns are blocked inside the patch safety verifier.
@@ -113,11 +113,12 @@ docker compose up --build
 | :--- | :--- |
 | Health & Metrics | `GET /health`, `/health/live`, `/health/ready`, `/metrics` |
 | Auth & Tenants | `GET /auth/me`, `POST /auth/token`, `GET/POST /tenants`, `GET /tenants/msp-rollup` |
-| Knowledge Graph | `GET /graph`, `POST /graph/nodes`, `POST /graph/edges`, `POST /graph/search` |
-| Attack Paths | `POST /attack-paths/simulate`, `GET /attack-paths` |
+| Knowledge Graph | `GET /graph`, `POST /graph/nodes`, `POST /graph/edges`, `GET /graph/search` |
+| Native Ingestion | `POST /ingest/sarif`, `POST /ingest/cloud-iam`, `POST /webhooks/alertmanager`, `POST /webhooks/github` |
+| Attack Paths & What-If | `POST /attack-paths/simulate`, `POST /attack-paths/what-if`, `GET /attack-paths` |
 | Investigations | `GET /investigations`, `POST /investigations/run` |
 | Drift & Patches | `POST /drift/scan`, `GET /drift/findings`, `GET /patches`, `POST /patches/synthesize`, `POST /patches/{id}/dispatch` |
-| Compliance & Connectors | `GET /compliance/posture`, `POST /compliance/evidence-bundle`, `GET /connectors` |
+| Compliance & Connectors | `GET /compliance/posture`, `POST /compliance/evidence-bundle`, `GET /connectors`, `POST /connectors/{name}/sync`, `GET /connectors/credentials`, `POST /connectors/{name}/credentials` |
 | Governance & Seed | `GET /approvals`, `POST /approvals/{id}/decide`, `GET /audit/events`, `GET /audit/verify`, `POST /pii/redact`, `POST /seed/demo` |
 
 ## License

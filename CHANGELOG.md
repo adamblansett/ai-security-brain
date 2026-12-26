@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.0 — 2026-12-26
+
+### Added
+- **Native SARIF 2.1.0 & Cloud IAM Ingestion (`backend/app/ingestion/parsers.py`):** New `POST /api/v1/ingest/sarif` (Trivy, Semgrep, CodeQL, Gitleaks, `vibe-audit`) and `POST /api/v1/ingest/cloud-iam` (AWS/GCP/Cloudflare IAM identities, roles, trust policies, and public resources) endpoints normalizing scanner and cloud snapshots directly into the Security Knowledge Graph with SHA-256 snapshots and audit events.
+- **Counterfactual What-If Choke-Point Remediation Simulator (`POST /api/v1/attack-paths/what-if`):** Deterministic before-vs-after Dijkstra simulation quantifying exact eliminated paths, forced higher-cost reroutes, peak score delta, blast-radius reduction %, and full crown-jewel isolation before staging patches.
+- **Vaulted Connector Credentials & PostgreSQL RLS Session Scoping (`0003_connector_credentials`):** Persistent `connector_credentials` table protected by PostgreSQL `FORCE ROW LEVEL SECURITY` and pure-stdlib PBKDF2-HMAC-SHA256 + SHA-256 CTR + HMAC-SHA256 Encrypt-then-MAC vault (`GET /api/v1/connectors/credentials`, `POST /api/v1/connectors/{name}/credentials`), wired into authenticated Mode A connector probes plus `set_rls_tenant_context()` on PostgreSQL sessions.
+- **8-Tool Stdio MCP Server (`@adamblansett/ai-security-brain-mcp@0.3.0`):** Added `simulate_choke_point_mitigation` and `ingest_sarif_findings` tools and fixed `serverInfo.version` to read dynamically from `package.json` (eliminating `0.1.0` drift).
+- **Control Plane UI v0.3.0 (`frontend/`):** Added interactive What-If hardening buttons & before/after blast-radius banner, native SARIF 2.1.0 / Cloud IAM JSON ingestion form, encrypted connector credential vault form, and accessible `role="status"` live announcements.
+
 ## v0.2.0 — 2026-12-20
 
 ### Added
