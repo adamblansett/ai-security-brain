@@ -8,8 +8,8 @@ Fuse fragmented IT, SOC, cloud, identity, code, and compliance signals into a si
 flowchart LR
     subgraph Ingest["Ingestion Layer"]
         A["Mode A: Vault-Authenticated Adapters (ai-soc-analyst, ai-it-admin, ai-compliance-auditor, ai-data-governance, code-audit)"]
-        B["Mode B: Live Pull Collectors (GitHub, AWS IAM, Okta SCIM) + Native SARIF 2.1.0 & HMAC Webhooks"]
-        C["10-Tool MCP Sensor Mesh"]
+        B["Mode B: Live Pull Collectors (GitHub, AWS IAM, Okta SCIM, GCP, Azure) + SIEM Ingest (Splunk HEC, Elastic ECS, Sentinel) + SARIF 2.1.0 & HMAC Webhooks"]
+        C["12-Tool Stdio MCP Sensor Mesh"]
     end
 
     subgraph Core["PostgreSQL 16 + pgvector HNSW Core"]
@@ -19,7 +19,8 @@ flowchart LR
         D["Built-in + Policy-as-Code Drift Brain, SARIF 2.1.0 Export & Patch Synthesizer"]
     end
 
-    subgraph Gov["Governance & Realtime Gate"]
+    subgraph Gov["Governance, SSO & Realtime Gate"]
+        SSO["Opt-In Enterprise SSO (OIDC RS256/ES256 + XXE-Hardened SAML 2.0)"]
         H["HTTP 409 HITL + Separation of Duties"]
         AU["SHA-256 Hash-Chained Audit Log + Live SSE & Slack/Discord/PagerDuty Alerts"]
     end
@@ -27,6 +28,7 @@ flowchart LR
     A --> G
     B --> G
     C --> G
+    SSO --> H
     G --> S --> AG --> H --> AU
     G --> D --> H
 ```
@@ -50,8 +52,8 @@ flowchart LR
 ## Production Security Invariants
 
 1. **PostgreSQL Row-Level Security enforced & CI-proven:** Every tenant-scoped table has `FORCE ROW LEVEL SECURITY` (`0002`–`0004`). Container startup runs `alembic upgrade head` via `backend/entrypoint.sh` before `uvicorn` serves requests, and `init_db()` refuses to fall back to `create_all()` on PostgreSQL. Authenticated requests authorize `actor.tenant_id` (or explicit cross-tenant `msp_admin`/`platform_admin` permissions) via `authorize_tenant_access()` before binding session-local `app.current_tenant_id` via `set_rls_tenant_context()`. Tenant-scoped list/read/write endpoints, approval listing/decisions, patch dispatch, policy deletion (accepting optional `tenant_id` query param or actor `tenant_id`), and `msp-rollup` (iterating per-tenant RLS context) bind RLS explicitly; `audit_events` maintains per-tenant SHA-256 hash chains verified under live `pgvector/pgvector:pg16` with a non-superuser role (`NOSUPERUSER NOBYPASSRLS`) in GitHub Actions CI (`postgres-pgvector-rls`).
-2. **Fail-fast production config:** `validate_production_security()` rejects weak/default `AUTH_SECRET_KEY`, `VAULT_MASTER_KEY`, or wildcard `*` CORS in `APP_ENV=production`.
+2. **Fail-fast production config & opt-in Enterprise SSO:** `validate_production_security()` rejects weak/default `AUTH_SECRET_KEY`, `VAULT_MASTER_KEY`, or wildcard `*` CORS in `APP_ENV=production`. Enterprise SSO (`SSO_ENABLED=false` by default) validates OIDC `RS256`/`ES256` signatures (blocking `alg=none`/HS256 confusion), parses SAML 2.0 XML via `defusedxml` with DTD/entity declarations forbidden (anti-XXE / Billion Laughs), enforces `Issuer`/`Audience`/`NotOnOrAfter`, and maps IdP groups to AegisBrain RBAC roles.
 3. **Zero blind shell execution:** No `subprocess` execution exists inside `backend/app/`; generated patches are verified statically for dangerous patterns (`rm -rf`, `curl | bash`, `0.0.0.0/0`, `DROP DATABASE`, etc.).
 4. **Pure-stdlib authenticated credential vault & HTTPS transport:** Derives separate encryption and MAC keys with PBKDF2-HMAC-SHA256, encrypts via SHA-256 CTR stream, authenticates with HMAC-SHA256 (`hmac.compare_digest`), and enforces HTTPS whenever sending vaulted credentials or webhook secrets to non-loopback endpoints.
-5. **Cloud egress lockdown:** `LLM_ALLOW_CLOUD=false` or tenant `zero_egress` blocks all external LLM calls; when enabled, `redact_pii_and_secrets()` scrubs PEM keys, cloud tokens, JWTs, SSNs, emails, and IPv4 addresses before egress.
-6. **Non-root containers:** Both backend and Nginx frontend images run as unprivileged users with live/ready probes.
+5. **Cloud egress lockdown & PII-safe SIEM ingest:** `LLM_ALLOW_CLOUD=false` or tenant `zero_egress` blocks all external LLM calls; `redact_pii_and_secrets()` scrubs PEM keys, cloud tokens, JWTs, SSNs, emails, and IPv4 addresses before cloud LLM egress and during Splunk HEC / Elastic ECS / Microsoft Sentinel ingestion.
+6. **Non-root GHCR containers:** Both `ghcr.io/adamblansett/ai-security-brain-backend` and `ghcr.io/adamblansett/ai-security-brain-frontend` run as unprivileged users with live/ready probes.

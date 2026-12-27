@@ -26,7 +26,7 @@ def export_findings_to_sarif(
     tenant_slug: str,
     findings: list[DriftFinding],
     attack_paths: list[dict[str, Any]],
-    app_version: str = "0.4.0",
+    app_version: str = "0.5.0",
 ) -> dict[str, Any]:
     """Build a SARIF 2.1.0 JSON report from open drift findings and top attack paths."""
     rules_by_id: dict[str, dict[str, Any]] = {}

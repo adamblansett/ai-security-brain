@@ -78,17 +78,38 @@ export const TOOLS = [
   {
     name: "pull_external_collector",
     description:
-      "Trigger a read-only external pull collector (github, aws_iam, or okta_scim) using vaulted credentials or dry-run mode.",
+      "Trigger a read-only external pull collector (github, aws_iam, okta_scim, gcp, or azure) using vaulted credentials or dry-run mode.",
     inputSchema: {
       type: "object",
       properties: {
         tenant_id: { type: "string" },
-        provider: { type: "string", enum: ["github", "aws_iam", "okta_scim"] },
+        provider: { type: "string", enum: ["github", "aws_iam", "okta_scim", "gcp", "azure"] },
         repo_full_name: { type: "string" },
         dry_run: { type: "boolean" },
       },
       required: ["tenant_id", "provider"],
     },
+  },
+  {
+    name: "ingest_siem_alerts",
+    description:
+      "Normalize Splunk HEC, Elastic ECS, or Microsoft Sentinel SIEM alerts into the Security Knowledge Graph with SHA-256 evidence hashes and PII-safe metadata.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tenant_id: { type: "string" },
+        provider: { type: "string", enum: ["splunk_hec", "elastic_ecs", "sentinel"] },
+        payload: { type: "object" },
+        target_external_key: { type: "string" },
+      },
+      required: ["tenant_id", "provider", "payload"],
+    },
+  },
+  {
+    name: "check_sso_config",
+    description:
+      "Inspect non-secret Enterprise OIDC (RS256/ES256) and SAML 2.0 SSO configuration and IdP group-to-RBAC mapping.",
+    inputSchema: { type: "object", properties: {} },
   },
   {
     name: "investigate_incident",
@@ -179,6 +200,18 @@ export async function handleToolCall(name, args = {}, caller = callBrainApi) {
           dry_run: args.dry_run !== false,
         },
       });
+    case "ingest_siem_alerts":
+      return caller("/api/v1/ingest/siem", {
+        method: "POST",
+        body: {
+          tenant_id: args.tenant_id,
+          provider: args.provider,
+          payload: args.payload,
+          target_external_key: args.target_external_key,
+        },
+      });
+    case "check_sso_config":
+      return caller("/api/v1/auth/sso/config");
     case "investigate_incident":
       return caller("/api/v1/investigations/run", {
         method: "POST",

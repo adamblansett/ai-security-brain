@@ -412,7 +412,9 @@ export default function App() {
     };
   }, [selectedTenantId]);
 
-  const handlePullCollector = async (provider: "github" | "aws_iam" | "okta_scim") => {
+  const handlePullCollector = async (
+    provider: "github" | "aws_iam" | "okta_scim" | "gcp" | "azure"
+  ) => {
     if (!selectedTenantId) return;
     const res = await fetch(`/api/v1/collectors/${provider}/pull`, {
       method: "POST",
@@ -500,7 +502,7 @@ export default function App() {
         tenant_id: selectedTenantId,
         title: "AegisBrain Test Choke-Point Alert",
         severity: "critical",
-        summary: "Dry-run alert verification from Control Plane v0.4.0.",
+        summary: "Dry-run alert verification from Control Plane v0.5.0.",
         dry_run: true,
       }),
     });
@@ -803,7 +805,7 @@ export default function App() {
             <div>
               <h1 className="text-lg font-bold tracking-tight text-white">AegisBrain</h1>
               <p className="text-xs text-slate-400">
-                AI IT Security Brain v0.4.0 · Knowledge Graph · Live SSE · Policy-as-Code Control Plane
+                AI IT Security Brain v0.5.0 · Knowledge Graph · Cloud/SIEM · Enterprise SSO Control Plane
               </p>
             </div>
           </div>
@@ -1018,6 +1020,8 @@ export default function App() {
                         <option value="github-collector">github-collector</option>
                         <option value="aws-iam-collector">aws-iam-collector</option>
                         <option value="okta-scim-collector">okta-scim-collector</option>
+                        <option value="gcp-posture-collector">gcp-posture-collector</option>
+                        <option value="azure-posture-collector">azure-posture-collector</option>
                       </select>
                     </div>
                     <div className="flex flex-col gap-1">
@@ -1086,6 +1090,20 @@ export default function App() {
                       className="rounded border border-cyan-700/60 bg-cyan-950/40 px-2.5 py-1 font-semibold text-cyan-300 hover:bg-cyan-900/50"
                     >
                       Pull Okta SCIM 2.0
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handlePullCollector("gcp")}
+                      className="rounded border border-cyan-700/60 bg-cyan-950/40 px-2.5 py-1 font-semibold text-cyan-300 hover:bg-cyan-900/50"
+                    >
+                      Pull GCP IAM/GCS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handlePullCollector("azure")}
+                      className="rounded border border-cyan-700/60 bg-cyan-950/40 px-2.5 py-1 font-semibold text-cyan-300 hover:bg-cyan-900/50"
+                    >
+                      Pull Azure Entra/Blob
                     </button>
                   </div>
                   {liveEvents.length > 0 && (

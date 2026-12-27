@@ -1,4 +1,4 @@
-"""Read-only external pull collectors for GitHub Security, AWS IAM/S3, and Okta SCIM 2.0."""
+"""Read-only external pull collectors for GitHub, AWS IAM/S3, Okta SCIM 2.0, GCP, and Azure."""
 
 from __future__ import annotations
 
@@ -16,13 +16,34 @@ from app.governance.service import append_audit_event
 from app.graph.service import capture_snapshot, upsert_edge, upsert_node
 from app.ingestion.parsers import ingest_cloud_iam_snapshot
 
-PULL_PROVIDERS = frozenset({"github", "aws_iam", "okta_scim"})
+PULL_PROVIDERS = frozenset({"github", "aws_iam", "okta_scim", "gcp", "azure"})
+
+_PROVIDER_ALIASES: dict[str, str] = {
+    "github": "github",
+    "aws": "aws_iam",
+    "aws_iam": "aws_iam",
+    "okta": "okta_scim",
+    "okta_scim": "okta_scim",
+    "gcp": "gcp",
+    "gcp_iam": "gcp",
+    "azure": "azure",
+    "azure_entra": "azure",
+    "azure_rbac": "azure",
+}
 
 _CREDENTIAL_KEY_BY_PROVIDER: dict[str, str] = {
     "github": "github-collector",
     "aws_iam": "aws-iam-collector",
     "okta_scim": "okta-scim-collector",
+    "gcp": "gcp-posture-collector",
+    "azure": "azure-posture-collector",
 }
+
+
+def normalize_pull_provider(provider: str) -> str:
+    """Resolve canonical pull collector provider name from input or shorthand alias."""
+    key = provider.strip().lower()
+    return _PROVIDER_ALIASES.get(key, key)
 
 
 async def _load_vault_cred(
@@ -422,3 +443,370 @@ async def pull_okta_scim(
         "edges_upserted": edges_upserted,
         "snapshot_sha256": snap.sha256_digest,
     }
+
+
+_GCP_PRIVILEGED_ROLES = frozenset(
+    {
+        "roles/owner",
+        "roles/editor",
+        "roles/iam.securityadmin",
+        "roles/iam.serviceaccountadmin",
+        "roles/storage.admin",
+        "roles/resourcemanager.organizationadmin",
+    }
+)
+
+
+def _normalize_gcp_payload(raw: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
+    """Normalize GCP Cloud Asset / IAM + GCS bucket payload into canonical IAM snapshot."""
+    if any(k in raw for k in ("identities", "roles", "resources")):
+        snapshot = {**raw, "provider": "gcp"}
+        raw_res = snapshot.get("resources")
+        raw_roles = snapshot.get("roles")
+        res_list: list[Any] = raw_res if isinstance(raw_res, list) else []
+        role_list: list[Any] = raw_roles if isinstance(raw_roles, list) else []
+        pub_count = sum(1 for r in res_list if isinstance(r, dict) and r.get("public_access"))
+        priv_count = sum(1 for r in role_list if isinstance(r, dict) and r.get("admin"))
+        return snapshot, pub_count, priv_count
+
+    identities_map: dict[str, dict[str, Any]] = {}
+    roles_map: dict[str, dict[str, Any]] = {}
+    resources_list: list[dict[str, Any]] = []
+    public_buckets = 0
+    privileged_bindings = 0
+
+    raw_buckets = raw.get("buckets") or raw.get("gcs_buckets") or []
+    if isinstance(raw_buckets, list):
+        for bucket in raw_buckets:
+            if not isinstance(bucket, dict):
+                continue
+            bname = str(bucket.get("name") or bucket.get("id") or "").strip()
+            if not bname:
+                continue
+            iam_members: list[str] = []
+            iam_cfg = bucket.get("iam_members") or bucket.get("members") or []
+            if isinstance(iam_cfg, list):
+                iam_members = [str(m) for m in iam_cfg]
+            is_public = bool(
+                bucket.get("public_access")
+                or bucket.get("publicAccessPrevention") == "inherited"
+                and any(m in {"allUsers", "allAuthenticatedUsers"} for m in iam_members)
+                or any(m in {"allUsers", "allAuthenticatedUsers"} for m in iam_members)
+            )
+            if is_public:
+                public_buckets += 1
+            contains_pii = bool(bucket.get("contains_pii", True))
+            resources_list.append(
+                {
+                    "id": bname,
+                    "label": f"gs://{bname}",
+                    "resource_type": "gcs_bucket",
+                    "public_access": is_public,
+                    "contains_pii": contains_pii,
+                    "crown_jewel": bool(bucket.get("crown_jewel", contains_pii)),
+                }
+            )
+
+    resource_ids = [r["id"] for r in resources_list]
+    raw_bindings = raw.get("iam_bindings") or raw.get("bindings") or []
+    if isinstance(raw_bindings, list):
+        for binding in raw_bindings:
+            if not isinstance(binding, dict):
+                continue
+            role_name = str(binding.get("role") or "").strip()
+            if not role_name:
+                continue
+            role_key = role_name.replace("/", "-").replace(".", "-").lower()
+            is_priv = role_name.lower() in _GCP_PRIVILEGED_ROLES or "admin" in role_name.lower()
+            if is_priv:
+                privileged_bindings += 1
+            raw_members = binding.get("members")
+            members = [str(m) for m in raw_members] if isinstance(raw_members, list) else []
+            trust_all = any(m in {"allUsers", "allAuthenticatedUsers"} for m in members)
+            roles_map[role_key] = {
+                "id": role_key,
+                "label": f"GCP IAM {role_name}",
+                "admin": is_priv,
+                "trust_all_principals": trust_all,
+                "resources": resource_ids,
+            }
+            for member in members:
+                if member in {"allUsers", "allAuthenticatedUsers"}:
+                    continue
+                ident_id = member.split(":", 1)[-1]
+                is_sa = member.startswith("serviceAccount:")
+                entry = identities_map.setdefault(
+                    ident_id,
+                    {
+                        "id": ident_id,
+                        "label": f"gcp:{member}",
+                        "mfa_enabled": not is_sa,
+                        "stale_credential": bool(binding.get("stale_key", is_sa)),
+                        "privileged": is_priv,
+                        "roles": [],
+                    },
+                )
+                if is_priv:
+                    entry["privileged"] = True
+                if role_key not in entry["roles"]:
+                    entry["roles"].append(role_key)
+
+    snapshot = {
+        "provider": "gcp",
+        "identities": list(identities_map.values()),
+        "roles": list(roles_map.values()),
+        "resources": resources_list,
+    }
+    return snapshot, public_buckets, privileged_bindings
+
+
+async def pull_gcp_posture(
+    db: AsyncSession,
+    *,
+    settings: Settings,
+    tenant_id: str,
+    tenant_slug: str,
+    actor_id: str,
+    dry_run: bool = False,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Pull read-only GCP Cloud Asset / IAM & GCS public bucket posture into the graph."""
+    endpoint, token = await _load_vault_cred(
+        db, settings=settings, tenant_id=tenant_id, provider="gcp"
+    )
+    mode = "dry_run"
+    raw_payload: dict[str, Any] = {
+        "iam_bindings": [
+            {
+                "role": "roles/owner",
+                "members": ["serviceAccount:sa-terraform-deploy@prod-gcp.iam.gserviceaccount.com"],
+                "stale_key": True,
+            }
+        ],
+        "buckets": [
+            {
+                "name": "prod-customer-exports",
+                "iam_members": ["allUsers"],
+                "contains_pii": True,
+                "crown_jewel": True,
+            }
+        ],
+    }
+
+    if not dry_run and endpoint and token:
+        safe_url = validate_outbound_url(
+            endpoint,
+            allow_local_orchestrator=settings.allow_local_orchestrator_urls,
+            require_https_for_remote=True,
+        )
+        mode = "live_pull"
+        async with httpx.AsyncClient(timeout=8.0, transport=transport) as client:
+            resp = await client.get(
+                safe_url,
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            )
+            if resp.status_code == 200 and isinstance(resp.json(), dict):
+                raw_payload = resp.json()
+
+    snapshot, public_buckets, privileged_bindings = _normalize_gcp_payload(raw_payload)
+    result = await ingest_cloud_iam_snapshot(
+        db,
+        tenant_id=tenant_id,
+        tenant_slug=tenant_slug,
+        iam_payload=snapshot,
+        actor_id=actor_id,
+    )
+    return {
+        "provider": "gcp",
+        "mode": mode,
+        "public_buckets": public_buckets,
+        "privileged_bindings": privileged_bindings,
+        **result,
+    }
+
+
+_AZURE_PRIVILEGED_ROLES = frozenset(
+    {
+        "owner",
+        "contributor",
+        "user access administrator",
+        "global administrator",
+        "privileged role administrator",
+        "storage blob data owner",
+    }
+)
+
+
+def _normalize_azure_payload(raw: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
+    """Normalize Azure Entra/RBAC role assignments & Storage Account public blob posture."""
+    if any(k in raw for k in ("identities", "roles", "resources")):
+        snapshot = {**raw, "provider": "azure"}
+        raw_res = snapshot.get("resources")
+        raw_roles = snapshot.get("roles")
+        res_list: list[Any] = raw_res if isinstance(raw_res, list) else []
+        role_list: list[Any] = raw_roles if isinstance(raw_roles, list) else []
+        pub_count = sum(1 for r in res_list if isinstance(r, dict) and r.get("public_access"))
+        priv_count = sum(1 for r in role_list if isinstance(r, dict) and r.get("admin"))
+        return snapshot, pub_count, priv_count
+
+    identities_map: dict[str, dict[str, Any]] = {}
+    roles_map: dict[str, dict[str, Any]] = {}
+    resources_list: list[dict[str, Any]] = []
+    public_storage_accounts = 0
+    privileged_assignments = 0
+
+    raw_accounts = raw.get("storage_accounts") or raw.get("storageAccounts") or []
+    if isinstance(raw_accounts, list):
+        for acct in raw_accounts:
+            if not isinstance(acct, dict):
+                continue
+            name = str(acct.get("name") or acct.get("id") or "").strip()
+            if not name:
+                continue
+            raw_props = acct.get("properties")
+            props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else acct
+            is_public = bool(
+                props.get("allowBlobPublicAccess")
+                or props.get("allow_blob_public_access")
+                or props.get("public_access")
+            )
+            if is_public:
+                public_storage_accounts += 1
+            contains_pii = bool(acct.get("contains_pii", True))
+            resources_list.append(
+                {
+                    "id": name,
+                    "label": f"https://{name}.blob.core.windows.net",
+                    "resource_type": "azure_blob_storage",
+                    "public_access": is_public,
+                    "contains_pii": contains_pii,
+                    "crown_jewel": bool(acct.get("crown_jewel", contains_pii)),
+                }
+            )
+
+    resource_ids = [r["id"] for r in resources_list]
+    raw_assignments = raw.get("role_assignments") or raw.get("roleAssignments") or []
+    if isinstance(raw_assignments, list):
+        for item in raw_assignments:
+            if not isinstance(item, dict):
+                continue
+            role_name = str(
+                item.get("roleDefinitionName") or item.get("role_name") or item.get("role") or ""
+            ).strip()
+            principal_id = str(
+                item.get("principalName")
+                or item.get("principalId")
+                or item.get("principal_id")
+                or ""
+            ).strip()
+            if not role_name or not principal_id:
+                continue
+            role_key = role_name.lower().replace(" ", "-")
+            is_priv = role_name.lower() in _AZURE_PRIVILEGED_ROLES or "admin" in role_name.lower()
+            if is_priv:
+                privileged_assignments += 1
+            roles_map[role_key] = {
+                "id": role_key,
+                "label": f"Azure RBAC {role_name}",
+                "admin": is_priv,
+                "trust_all_principals": False,
+                "resources": resource_ids,
+            }
+            principal_type = str(item.get("principalType") or item.get("principal_type") or "User")
+            default_mfa = principal_type != "ServicePrincipal"
+            mfa_enabled = bool(item.get("mfa_enabled", item.get("mfaEnabled", default_mfa)))
+            stale = bool(
+                item.get("stale_credential", principal_type == "ServicePrincipal")
+            )
+            entry = identities_map.setdefault(
+                principal_id,
+                {
+                    "id": principal_id,
+                    "label": f"azure:{principal_type}:{principal_id}",
+                    "mfa_enabled": mfa_enabled,
+                    "stale_credential": stale,
+                    "privileged": is_priv,
+                    "roles": [],
+                },
+            )
+            if is_priv:
+                entry["privileged"] = True
+            if role_key not in entry["roles"]:
+                entry["roles"].append(role_key)
+
+    snapshot = {
+        "provider": "azure",
+        "identities": list(identities_map.values()),
+        "roles": list(roles_map.values()),
+        "resources": resources_list,
+    }
+    return snapshot, public_storage_accounts, privileged_assignments
+
+
+async def pull_azure_posture(
+    db: AsyncSession,
+    *,
+    settings: Settings,
+    tenant_id: str,
+    tenant_slug: str,
+    actor_id: str,
+    dry_run: bool = False,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Pull read-only Azure Entra/RBAC & Storage Account public blob posture into the graph."""
+    endpoint, token = await _load_vault_cred(
+        db, settings=settings, tenant_id=tenant_id, provider="azure"
+    )
+    mode = "dry_run"
+    raw_payload: dict[str, Any] = {
+        "roleAssignments": [
+            {
+                "principalName": "sp-ci-release-pipeline",
+                "principalType": "ServicePrincipal",
+                "roleDefinitionName": "Owner",
+                "mfaEnabled": False,
+            }
+        ],
+        "storageAccounts": [
+            {
+                "name": "stprodcustomerblobs",
+                "properties": {"allowBlobPublicAccess": True},
+                "contains_pii": True,
+                "crown_jewel": True,
+            }
+        ],
+    }
+
+    if not dry_run and endpoint and token:
+        safe_url = validate_outbound_url(
+            endpoint,
+            allow_local_orchestrator=settings.allow_local_orchestrator_urls,
+            require_https_for_remote=True,
+        )
+        mode = "live_pull"
+        async with httpx.AsyncClient(timeout=8.0, transport=transport) as client:
+            resp = await client.get(
+                safe_url,
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            )
+            if resp.status_code == 200 and isinstance(resp.json(), dict):
+                raw_payload = resp.json()
+
+    snapshot, public_storage_accounts, privileged_assignments = _normalize_azure_payload(
+        raw_payload
+    )
+    result = await ingest_cloud_iam_snapshot(
+        db,
+        tenant_id=tenant_id,
+        tenant_slug=tenant_slug,
+        iam_payload=snapshot,
+        actor_id=actor_id,
+    )
+    return {
+        "provider": "azure",
+        "mode": mode,
+        "public_storage_accounts": public_storage_accounts,
+        "privileged_assignments": privileged_assignments,
+        **result,
+    }
+

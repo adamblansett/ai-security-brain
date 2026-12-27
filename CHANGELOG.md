@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.0 — 2026-12-27
+
+### Added
+- **GCP & Azure Cloud Posture Pull Collectors (`backend/app/connectors/pull_collectors.py`, `POST /api/v1/collectors/{provider}/pull`):** Extended the SSRF-guarded read-only collector suite beyond GitHub, AWS IAM/S3, and Okta SCIM 2.0 with **GCP** (Cloud Asset / IAM bindings & `allUsers` / `allAuthenticatedUsers` public GCS buckets) and **Azure** (Entra / RBAC privileged role assignments & Storage Account `allowBlobPublicAccess` posture) supporting live vaulted bearer tokens (`gcp-posture-collector`, `azure-posture-collector`) and deterministic offline fixtures.
+- **Splunk HEC, Elastic ECS & Microsoft Sentinel SIEM Ingest (`backend/app/ingestion/parsers.py`, `POST /api/v1/ingest/siem`):** Added deterministic tenant-scoped SIEM alert parsers for `splunk_hec`, `elastic_ecs`, and `sentinel` normalizing alerts, hosts, identities, IOCs, and cloud resources into the Security Knowledge Graph with SHA-256 `evidence_hash` digests and automatic PII/secret redaction.
+- **Opt-In Enterprise OIDC & SAML 2.0 SSO (`backend/app/core/sso.py`, `GET /api/v1/auth/sso/config`, `POST /api/v1/auth/sso/exchange`):** Disabled by default (`SSO_ENABLED=false`) so existing HS256 JWT auth stays untouched. Supports OIDC `RS256`/`ES256` verification via JWKS/PEM with issuer/audience/expiry checks and IdP group-to-RBAC role mapping, plus XXE-hardened SAML 2.0 XML parsing via `defusedxml` (rejecting DTD/entity expansion, expired `NotOnOrAfter`, and bad `Audience`/`Issuer`).
+- **Automated GHCR Container Publishing (`.github/workflows/publish-ghcr.yml`):** Builds and publishes `ghcr.io/adamblansett/ai-security-brain-backend` and `ghcr.io/adamblansett/ai-security-brain-frontend` with OCI labels and `v0.5.0`, `0.5.0`, and `latest` tags on GitHub Releases and `workflow_dispatch`.
+- **12-Tool Stdio MCP Server (`@adamblansett/ai-security-brain-mcp@0.5.0`):** Added `ingest_siem_alerts` (Splunk HEC / Elastic ECS / Sentinel) and `check_sso_config` tools, and extended `pull_external_collector` to support `github`, `aws_iam`, `okta_scim`, `gcp`, and `azure`.
+- **Control Plane UI v0.5.0 & Helm Chart `0.5.0`:** Added one-click GCP IAM/GCS and Azure Entra/Blob pull triggers and credential vault options in the React Control Plane and refreshed `docs/LAUNCH_KIT.md` for `v0.5.0`.
+
 ## v0.4.0 — 2026-12-26
 
 ### Added

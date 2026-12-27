@@ -1,8 +1,9 @@
-"""Native SARIF 2.1.0 and Cloud IAM/Exposure snapshot ingestion into the Knowledge Graph."""
+"""Native SARIF 2.1.0, Cloud IAM/Exposure, and SIEM (Splunk/Elastic/Sentinel) ingestion."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import GraphEdge, GraphNode
 from app.governance.service import append_audit_event
 from app.graph.service import capture_snapshot, upsert_edge, upsert_node
+from app.llm.pii import redact_pii_and_secrets
 
 _SECRET_SCANNERS = frozenset(
     {
@@ -582,3 +584,564 @@ async def ingest_cloud_iam_snapshot(
         "unmfa_identities": unmfa_identities,
         "snapshot_sha256": snap.sha256_digest,
     }
+
+
+SIEM_PROVIDERS = frozenset({"splunk_hec", "elastic_ecs", "sentinel"})
+
+_SIEM_SEV_MAP: dict[str, tuple[str, float]] = {
+    "critical": ("critical", 92.0),
+    "high": ("high", 82.0),
+    "medium": ("medium", 62.0),
+    "informational": ("low", 36.0),
+    "low": ("low", 40.0),
+}
+
+
+def _normalize_siem_severity(raw_sev: Any, risk_score_hint: Any = None) -> tuple[str, float]:
+    if risk_score_hint is not None:
+        try:
+            score = float(risk_score_hint)
+            clamped = round(max(15.0, min(98.0, score)), 1)
+            if clamped >= 85.0:
+                return "critical", clamped
+            if clamped >= 70.0:
+                return "high", clamped
+            if clamped >= 45.0:
+                return "medium", clamped
+            return "low", clamped
+        except (TypeError, ValueError):
+            pass
+    if isinstance(raw_sev, (int, float)):
+        num = float(raw_sev)
+        if num >= 80:
+            return "critical", 92.0
+        if num >= 60:
+            return "high", 82.0
+        if num >= 40:
+            return "medium", 62.0
+        return "low", 40.0
+    key = str(raw_sev or "high").strip().lower()
+    return _SIEM_SEV_MAP.get(key, ("high", 80.0))
+
+
+def _nested_get(doc: dict[str, Any], dotted_key: str) -> Any:
+    if dotted_key in doc:
+        return doc[dotted_key]
+    cur: Any = doc
+    for part in dotted_key.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def _hash_id(value: str) -> str:
+    return hashlib.sha256(value.strip().lower().encode("utf-8")).hexdigest()[:12]
+
+
+def _extract_splunk_hec_events(
+    payload: dict[str, Any] | list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    raw_items: list[dict[str, Any]]
+    if isinstance(payload, list):
+        raw_items = [x for x in payload if isinstance(x, dict)]
+    elif isinstance(payload.get("events"), list):
+        raw_items = [x for x in payload["events"] if isinstance(x, dict)]
+    else:
+        raw_items = [payload]
+
+    normalized: list[dict[str, Any]] = []
+    for idx, env in enumerate(raw_items):
+        raw_ev = env.get("event")
+        body: dict[str, Any] = raw_ev if isinstance(raw_ev, dict) else env
+        title = str(
+            body.get("search_name")
+            or body.get("alert_name")
+            or body.get("signature")
+            or body.get("rule_name")
+            or body.get("message")
+            or env.get("sourcetype")
+            or f"Splunk HEC Alert #{idx + 1}"
+        )
+        sev, risk = _normalize_siem_severity(
+            body.get("severity") or body.get("urgency"), body.get("risk_score")
+        )
+        host = str(body.get("dest") or body.get("host") or env.get("host") or "").strip()
+        user = str(body.get("user") or body.get("src_user") or "").strip()
+        src_ip = str(body.get("src_ip") or body.get("src") or body.get("ioc") or "").strip()
+        raw_mitre = body.get("mitre_attack_id") or body.get("mitre_attack") or []
+        if isinstance(raw_mitre, str):
+            mitre = [raw_mitre]
+        elif isinstance(raw_mitre, list):
+            mitre = [str(m) for m in raw_mitre if str(m).strip()]
+        else:
+            mitre = []
+        normalized.append(
+            {
+                "event_id": str(body.get("sid") or body.get("id") or env.get("time") or idx),
+                "title": title,
+                "severity": sev,
+                "risk_score": risk,
+                "host": host,
+                "principal": user,
+                "ioc": src_ip,
+                "cloud_resource": str(body.get("resource") or "").strip(),
+                "mitre_techniques": mitre,
+                "sourcetype": str(env.get("sourcetype") or "splunk:hec"),
+                "index": str(env.get("index") or "security"),
+            }
+        )
+    return normalized
+
+
+def _extract_elastic_ecs_events(
+    payload: dict[str, Any] | list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    raw_items: list[dict[str, Any]] = []
+    if isinstance(payload, list):
+        raw_items = [x for x in payload if isinstance(x, dict)]
+    elif isinstance(payload.get("hits"), dict) and isinstance(payload["hits"].get("hits"), list):
+        for hit in payload["hits"]["hits"]:
+            if isinstance(hit, dict):
+                src = hit.get("_source")
+                raw_items.append(src if isinstance(src, dict) else hit)
+    elif isinstance(payload.get("alerts"), list):
+        raw_items = [x for x in payload["alerts"] if isinstance(x, dict)]
+    elif isinstance(payload.get("events"), list):
+        raw_items = [x for x in payload["events"] if isinstance(x, dict)]
+    else:
+        raw_items = [payload]
+
+    normalized: list[dict[str, Any]] = []
+    for idx, doc in enumerate(raw_items):
+        title = str(
+            _nested_get(doc, "kibana.alert.rule.name")
+            or _nested_get(doc, "signal.rule.name")
+            or _nested_get(doc, "rule.name")
+            or _nested_get(doc, "event.action")
+            or doc.get("message")
+            or f"Elastic ECS Alert #{idx + 1}"
+        )
+        sev, risk = _normalize_siem_severity(
+            _nested_get(doc, "kibana.alert.severity")
+            or _nested_get(doc, "signal.rule.severity")
+            or _nested_get(doc, "event.severity"),
+            _nested_get(doc, "kibana.alert.risk_score") or _nested_get(doc, "event.risk_score"),
+        )
+        host = str(
+            _nested_get(doc, "host.name") or _nested_get(doc, "host.hostname") or ""
+        ).strip()
+        user = str(
+            _nested_get(doc, "user.name") or _nested_get(doc, "user.email") or ""
+        ).strip()
+        src_ip = str(
+            _nested_get(doc, "source.ip") or _nested_get(doc, "threat.indicator.ip") or ""
+        ).strip()
+        cloud_res = str(
+            _nested_get(doc, "cloud.instance.id") or _nested_get(doc, "cloud.service.name") or ""
+        ).strip()
+        raw_tech = _nested_get(doc, "threat.technique.id")
+        if isinstance(raw_tech, list):
+            mitre = [str(t) for t in raw_tech if str(t).strip()]
+        elif raw_tech:
+            mitre = [str(raw_tech)]
+        else:
+            mitre = []
+        normalized.append(
+            {
+                "event_id": str(_nested_get(doc, "event.id") or doc.get("_id") or idx),
+                "title": title,
+                "severity": sev,
+                "risk_score": risk,
+                "host": host,
+                "principal": user,
+                "ioc": src_ip,
+                "cloud_resource": cloud_res,
+                "mitre_techniques": mitre,
+                "ecs_version": str(_nested_get(doc, "ecs.version") or "8.11"),
+            }
+        )
+    return normalized
+
+
+def _extract_sentinel_events(
+    payload: dict[str, Any] | list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    raw_items: list[dict[str, Any]]
+    workspace_name = "sentinel-workspace"
+    if isinstance(payload, list):
+        raw_items = [x for x in payload if isinstance(x, dict)]
+    else:
+        workspace_name = str(payload.get("workspaceName") or "sentinel-workspace")
+        if isinstance(payload.get("incidents"), list):
+            raw_items = [x for x in payload["incidents"] if isinstance(x, dict)]
+        elif isinstance(payload.get("alerts"), list):
+            raw_items = [x for x in payload["alerts"] if isinstance(x, dict)]
+        elif isinstance(payload.get("events"), list):
+            raw_items = [x for x in payload["events"] if isinstance(x, dict)]
+        elif isinstance(payload.get("object"), dict):
+            raw_items = [payload["object"]]
+        else:
+            raw_items = [payload]
+
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        raw_props = item.get("properties")
+        props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else item
+        title = str(
+            props.get("title")
+            or props.get("alertDisplayName")
+            or item.get("name")
+            or f"Microsoft Sentinel Incident #{idx + 1}"
+        )
+        sev, risk = _normalize_siem_severity(props.get("severity"), props.get("confidenceScore"))
+        host = str(props.get("hostName") or "").strip()
+        principal = str(props.get("userPrincipalName") or "").strip()
+        ioc = str(props.get("sourceIp") or "").strip()
+        cloud_res = str(props.get("azureResourceId") or "").strip()
+
+        raw_entities = props.get("entities") or item.get("entities") or []
+        if isinstance(raw_entities, list):
+            for ent in raw_entities:
+                if not isinstance(ent, dict):
+                    continue
+                kind = str(ent.get("kind") or ent.get("type") or "").strip().lower()
+                raw_ep = ent.get("properties")
+                eprops: dict[str, Any] = raw_ep if isinstance(raw_ep, dict) else ent
+                if kind == "host" and not host:
+                    host = str(eprops.get("hostName") or eprops.get("dnsDomain") or "").strip()
+                elif kind == "account" and not principal:
+                    principal = str(
+                        eprops.get("accountName")
+                        or eprops.get("upnSuffix")
+                        or eprops.get("aadUserId")
+                        or ""
+                    ).strip()
+                elif kind == "ip" and not ioc:
+                    ioc = str(eprops.get("address") or "").strip()
+                elif kind in {"azureresource", "cloudapplication"} and not cloud_res:
+                    cloud_res = str(
+                        eprops.get("resourceId") or eprops.get("appName") or ""
+                    ).strip()
+
+        raw_techs = props.get("techniques") or props.get("tactics") or []
+        mitre = [str(t) for t in raw_techs if str(t).strip()] if isinstance(raw_techs, list) else []
+        normalized.append(
+            {
+                "event_id": str(
+                    props.get("incidentNumber")
+                    or props.get("systemAlertId")
+                    or item.get("name")
+                    or idx
+                ),
+                "title": title,
+                "severity": sev,
+                "risk_score": risk,
+                "host": host,
+                "principal": principal,
+                "ioc": ioc,
+                "cloud_resource": cloud_res,
+                "mitre_techniques": mitre,
+                "workspace": workspace_name,
+            }
+        )
+    return normalized
+
+
+async def ingest_siem_alerts(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    tenant_slug: str,
+    provider: str,
+    siem_payload: dict[str, Any] | list[dict[str, Any]],
+    target_external_key: str | None = None,
+    actor_id: str = "siem-ingest",
+) -> dict[str, Any]:
+    """Normalize Splunk HEC, Elastic ECS, or Microsoft Sentinel alerts into graph entities."""
+    prov = provider.strip().lower()
+    if prov not in SIEM_PROVIDERS:
+        raise ValueError(
+            f"Unsupported SIEM provider '{prov}'. Expected one of: {sorted(SIEM_PROVIDERS)}"
+        )
+
+    if prov == "splunk_hec":
+        events = _extract_splunk_hec_events(siem_payload)
+    elif prov == "elastic_ecs":
+        events = _extract_elastic_ecs_events(siem_payload)
+    else:
+        events = _extract_sentinel_events(siem_payload)
+
+    if not events:
+        raise ValueError(f"SIEM payload for '{prov}' contained no ingestible alert events.")
+
+    target_node = None
+    if target_external_key and target_external_key.strip():
+        clean_target = target_external_key.strip()
+        full_target = (
+            clean_target
+            if clean_target.startswith(f"{tenant_slug}:")
+            else f"{tenant_slug}:{clean_target}"
+        )
+        existing_target = (
+            await db.execute(
+                select(GraphNode).where(
+                    GraphNode.tenant_id == tenant_id,
+                    GraphNode.external_key == full_target,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_target is not None:
+            target_node = existing_target
+        else:
+            target_node = await upsert_node(
+                db,
+                tenant_id=tenant_id,
+                external_key=full_target,
+                node_kind="asset",
+                label=redact_pii_and_secrets(clean_target.split(":", 1)[-1])[0][:200],
+                risk_score=74.0,
+            )
+
+    nodes_upserted = 0
+    edges_upserted = 0
+    total_pii_redactions = 0
+    findings: list[dict[str, Any]] = []
+    evidence_hashes: list[str] = []
+
+    for evt in events:
+        canonical = json.dumps(evt, sort_keys=True, separators=(",", ":"))
+        evidence_hash = hashlib.sha256(f"{prov}|{canonical}".encode()).hexdigest()
+        evidence_hashes.append(evidence_hash)
+
+        safe_title, c_title = redact_pii_and_secrets(str(evt["title"]))
+        total_pii_redactions += c_title
+        sev = str(evt["severity"])
+        risk = float(evt["risk_score"])
+        mitre = list(evt.get("mitre_techniques") or [])
+
+        alert_node = await upsert_node(
+            db,
+            tenant_id=tenant_id,
+            external_key=f"{tenant_slug}:siem:{prov}:alert:{evidence_hash[:12]}",
+            node_kind="alert",
+            label=f"[{prov}] {safe_title}"[:200],
+            risk_score=risk,
+            internet_exposed=sev in {"critical", "high"},
+            attributes={
+                "source": f"siem_{prov}",
+                "provider": prov,
+                "severity": sev,
+                "evidence_hash": evidence_hash,
+                "mitre_techniques": mitre[:8],
+                "pii_safe": True,
+            },
+        )
+        nodes_upserted += 1
+
+        raw_host = str(evt.get("host") or "").strip()
+        if raw_host:
+            safe_host, c_host = redact_pii_and_secrets(raw_host)
+            total_pii_redactions += c_host
+            host_key = f"{tenant_slug}:siem:asset:{_hash_id(raw_host)}"
+            host_node = await upsert_node(
+                db,
+                tenant_id=tenant_id,
+                external_key=host_key,
+                node_kind="asset",
+                label=safe_host[:200],
+                risk_score=max(60.0, risk - 8.0),
+                attributes={
+                    "source": f"siem_{prov}",
+                    "host_hash": _hash_id(raw_host),
+                    "pii_safe": True,
+                },
+            )
+            await upsert_edge(
+                db,
+                tenant_id=tenant_id,
+                source_id=alert_node.id,
+                target_id=host_node.id,
+                edge_kind="TRIGGERED_BY",
+                weight=0.75 if sev == "critical" else 0.85,
+                exploitability=round(min(0.95, risk / 100.0), 2),
+                evidence={
+                    "source": f"siem_{prov}",
+                    "evidence_hash": evidence_hash,
+                    "entity": "asset",
+                },
+            )
+            nodes_upserted += 1
+            edges_upserted += 1
+
+        raw_principal = str(evt.get("principal") or "").strip()
+        if raw_principal:
+            safe_principal, c_p = redact_pii_and_secrets(raw_principal)
+            total_pii_redactions += c_p
+            p_hash = _hash_id(raw_principal)
+            id_label = (
+                f"siem-identity-{p_hash[:8]}"
+                if "[REDACTED_" in safe_principal
+                else safe_principal[:200]
+            )
+            id_node = await upsert_node(
+                db,
+                tenant_id=tenant_id,
+                external_key=f"{tenant_slug}:siem:identity:{p_hash}",
+                node_kind="identity",
+                label=id_label,
+                risk_score=max(65.0, risk - 5.0),
+                attributes={
+                    "source": f"siem_{prov}",
+                    "principal_hash": p_hash,
+                    "pii_safe": True,
+                },
+            )
+            await upsert_edge(
+                db,
+                tenant_id=tenant_id,
+                source_id=alert_node.id,
+                target_id=id_node.id,
+                edge_kind="TRIGGERED_BY",
+                weight=0.8,
+                exploitability=0.82,
+                evidence={
+                    "source": f"siem_{prov}",
+                    "evidence_hash": evidence_hash,
+                    "entity": "identity",
+                },
+            )
+            nodes_upserted += 1
+            edges_upserted += 1
+
+        raw_ioc = str(evt.get("ioc") or "").strip()
+        if raw_ioc:
+            _, c_ioc = redact_pii_and_secrets(raw_ioc)
+            total_pii_redactions += c_ioc
+            ioc_hash = _hash_id(raw_ioc)
+            ioc_node = await upsert_node(
+                db,
+                tenant_id=tenant_id,
+                external_key=f"{tenant_slug}:siem:ioc:{ioc_hash}",
+                node_kind="ioc",
+                label=f"SIEM IOC ({prov}:{ioc_hash[:8]})",
+                risk_score=max(75.0, risk),
+                internet_exposed=True,
+                attributes={
+                    "source": f"siem_{prov}",
+                    "indicator_hash": ioc_hash,
+                    "pii_safe": True,
+                },
+            )
+            await upsert_edge(
+                db,
+                tenant_id=tenant_id,
+                source_id=ioc_node.id,
+                target_id=alert_node.id,
+                edge_kind="TRIGGERED_BY",
+                weight=0.7,
+                exploitability=0.88,
+                evidence={
+                    "source": f"siem_{prov}",
+                    "evidence_hash": evidence_hash,
+                    "entity": "ioc",
+                },
+            )
+            nodes_upserted += 1
+            edges_upserted += 1
+
+        raw_cloud = str(evt.get("cloud_resource") or "").strip()
+        if raw_cloud:
+            safe_cloud, c_cloud = redact_pii_and_secrets(raw_cloud)
+            total_pii_redactions += c_cloud
+            c_hash = _hash_id(raw_cloud)
+            cloud_node = await upsert_node(
+                db,
+                tenant_id=tenant_id,
+                external_key=f"{tenant_slug}:siem:cloud:{c_hash}",
+                node_kind="cloud_resource",
+                label=safe_cloud[:200],
+                risk_score=max(68.0, risk - 4.0),
+                attributes={
+                    "source": f"siem_{prov}",
+                    "resource_hash": c_hash,
+                    "pii_safe": True,
+                },
+            )
+            await upsert_edge(
+                db,
+                tenant_id=tenant_id,
+                source_id=alert_node.id,
+                target_id=cloud_node.id,
+                edge_kind="EXPOSES",
+                weight=0.8,
+                exploitability=0.8,
+                evidence={
+                    "source": f"siem_{prov}",
+                    "evidence_hash": evidence_hash,
+                    "entity": "cloud_resource",
+                },
+            )
+            nodes_upserted += 1
+            edges_upserted += 1
+
+        if target_node is not None:
+            await upsert_edge(
+                db,
+                tenant_id=tenant_id,
+                source_id=alert_node.id,
+                target_id=target_node.id,
+                edge_kind="EXPOSES",
+                weight=0.8,
+                exploitability=0.85,
+                evidence={
+                    "source": f"siem_{prov}",
+                    "evidence_hash": evidence_hash,
+                    "linked_target": target_node.external_key,
+                },
+            )
+            edges_upserted += 1
+
+        findings.append(
+            {
+                "alert_node_id": alert_node.id,
+                "external_key": alert_node.external_key,
+                "provider": prov,
+                "severity": sev,
+                "risk_score": risk,
+                "title": safe_title[:200],
+                "mitre_techniques": mitre[:8],
+                "evidence_hash": evidence_hash,
+            }
+        )
+
+    snap = await capture_snapshot(db, tenant_id)
+    await append_audit_event(
+        db,
+        tenant_id=tenant_id,
+        event_type="ingest.siem",
+        actor_id=actor_id,
+        payload={
+            "provider": prov,
+            "events_ingested": len(events),
+            "nodes_upserted": nodes_upserted,
+            "edges_upserted": edges_upserted,
+            "pii_redactions": total_pii_redactions,
+            "evidence_hashes": evidence_hashes[:10],
+            "snapshot_sha256": snap.sha256_digest,
+        },
+    )
+    await db.commit()
+    return {
+        "source": "siem",
+        "provider": prov,
+        "events_ingested": len(events),
+        "nodes_upserted": nodes_upserted,
+        "edges_upserted": edges_upserted,
+        "pii_redactions": total_pii_redactions,
+        "evidence_hashes": evidence_hashes,
+        "findings": findings,
+        "snapshot_sha256": snap.sha256_digest,
+    }
+

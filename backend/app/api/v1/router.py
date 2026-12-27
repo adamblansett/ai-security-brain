@@ -25,7 +25,10 @@ from app.connectors.orchestrator import (
 )
 from app.connectors.pull_collectors import (
     PULL_PROVIDERS,
+    normalize_pull_provider,
     pull_aws_iam,
+    pull_azure_posture,
+    pull_gcp_posture,
     pull_github_security,
     pull_okta_scim,
 )
@@ -37,6 +40,12 @@ from app.core.security import (
     get_current_actor,
     issue_token,
     require_roles,
+)
+from app.core.sso import (
+    get_public_sso_config,
+    mint_sso_session,
+    verify_oidc_id_token,
+    verify_saml2_assertion,
 )
 from app.db.models import (
     ApprovalRequest,
@@ -61,7 +70,12 @@ from app.graph.service import (
     upsert_edge,
     upsert_node,
 )
-from app.ingestion.parsers import ingest_cloud_iam_snapshot, ingest_sarif_report
+from app.ingestion.parsers import (
+    SIEM_PROVIDERS,
+    ingest_cloud_iam_snapshot,
+    ingest_sarif_report,
+    ingest_siem_alerts,
+)
 from app.llm.pii import redact_pii_and_secrets
 from app.patches.synthesizer import synthesize_patch
 from app.realtime.events import (
@@ -84,6 +98,13 @@ router = APIRouter()
 class TokenRequest(BaseModel):
     actor_id: str = Field(min_length=2, max_length=120)
     role: str = Field(default="analyst")
+    tenant_id: str | None = None
+
+
+class SsoExchangeRequest(BaseModel):
+    protocol: str = Field(default="oidc")
+    id_token: str | None = None
+    saml_response: str | None = None
     tenant_id: str | None = None
 
 
@@ -142,6 +163,13 @@ class SarifIngestRequest(BaseModel):
 class CloudIamIngestRequest(BaseModel):
     tenant_id: str
     snapshot: dict[str, Any]
+
+
+class SiemIngestRequest(BaseModel):
+    tenant_id: str
+    provider: str = Field(min_length=3, max_length=32)
+    payload: dict[str, Any] | list[dict[str, Any]]
+    target_external_key: str | None = None
 
 
 class InvestigationRequest(BaseModel):
@@ -301,6 +329,71 @@ async def auth_token(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"access_token": tok, "token_type": "bearer"}
+
+
+@router.get("/auth/sso/config")
+async def auth_sso_config(settings: Settings = Depends(get_settings)) -> dict[str, Any]:
+    """Return non-secret Enterprise OIDC / SAML 2.0 SSO configuration metadata."""
+    return get_public_sso_config(settings)
+
+
+@router.post("/auth/sso/exchange")
+async def auth_sso_exchange(
+    req: SsoExchangeRequest,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Exchange a verified OIDC RS256/ES256 ID token or SAML 2.0 assertion for a session JWT."""
+    if not settings.sso_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Enterprise SSO is disabled (set SSO_ENABLED=true to enable).",
+        )
+
+    proto = req.protocol.strip().lower()
+    if proto == "oidc":
+        if not req.id_token:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Field 'id_token' is required for OIDC SSO exchange.",
+            )
+        identity = await verify_oidc_id_token(req.id_token, settings)
+    elif proto in {"saml", "saml2"}:
+        if not req.saml_response:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Field 'saml_response' is required for SAML 2.0 SSO exchange.",
+            )
+        identity = verify_saml2_assertion(req.saml_response, settings)
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported SSO protocol '{proto}'. Expected: ['oidc', 'saml2']",
+        )
+
+    session = mint_sso_session(identity, settings, requested_tenant_id=req.tenant_id)
+    effective_tid = session.get("tenant_id")
+    if effective_tid:
+        tenant = (
+            await db.execute(select(Tenant).where(Tenant.id == effective_tid))
+        ).scalar_one_or_none()
+        if tenant is None:
+            raise HTTPException(status_code=404, detail=f"Tenant not found: {effective_tid}")
+        await set_rls_tenant_context(db, tenant.id)
+        await append_audit_event(
+            db,
+            tenant_id=tenant.id,
+            event_type="auth.sso_exchange",
+            actor_id=identity.actor_id,
+            payload={
+                "protocol": identity.protocol,
+                "role": identity.role,
+                "issuer": identity.issuer,
+                "group_count": len(identity.groups),
+            },
+        )
+        await db.commit()
+    return session
 
 
 @router.post("/seed/demo")
@@ -1232,6 +1325,38 @@ async def ingest_cloud_iam(
     return res
 
 
+@router.post("/ingest/siem")
+async def ingest_siem(
+    req: SiemIngestRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    """Ingest Splunk HEC, Elastic ECS, or Microsoft Sentinel SIEM alerts into the graph."""
+    prov = req.provider.strip().lower()
+    if prov not in SIEM_PROVIDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported SIEM provider '{prov}'. Expected: {sorted(SIEM_PROVIDERS)}",
+        )
+    tenant = await _require_tenant(db, req.tenant_id, actor)
+    try:
+        res = await ingest_siem_alerts(
+            db,
+            tenant_id=tenant.id,
+            tenant_slug=tenant.slug,
+            provider=prov,
+            siem_payload=req.payload,
+            target_external_key=req.target_external_key,
+            actor_id=actor.actor_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    event_bus.publish(tenant.id, "ingest.siem", res)
+    return res
+
+
 @router.post("/collectors/{provider}/pull")
 async def pull_external_collector(
     provider: str,
@@ -1242,8 +1367,8 @@ async def pull_external_collector(
         require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
     ),
 ) -> dict[str, Any]:
-    """Trigger a read-only external pull collector (github, aws_iam, okta_scim)."""
-    prov = provider.strip().lower()
+    """Trigger a read-only external pull collector (github, aws_iam, okta_scim, gcp, azure)."""
+    prov = normalize_pull_provider(provider)
     if prov not in PULL_PROVIDERS:
         raise HTTPException(
             status_code=400,
@@ -1263,6 +1388,24 @@ async def pull_external_collector(
             )
         elif prov == "aws_iam":
             res = await pull_aws_iam(
+                db,
+                settings=settings,
+                tenant_id=tenant.id,
+                tenant_slug=tenant.slug,
+                actor_id=actor.actor_id,
+                dry_run=req.dry_run,
+            )
+        elif prov == "gcp":
+            res = await pull_gcp_posture(
+                db,
+                settings=settings,
+                tenant_id=tenant.id,
+                tenant_slug=tenant.slug,
+                actor_id=actor.actor_id,
+                dry_run=req.dry_run,
+            )
+        elif prov == "azure":
+            res = await pull_azure_posture(
                 db,
                 settings=settings,
                 tenant_id=tenant.id,

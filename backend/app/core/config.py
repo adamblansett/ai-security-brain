@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     app_name: str = "AegisBrain — AI IT Security Brain"
-    app_version: str = "0.4.0"
+    app_version: str = "0.5.0"
     app_env: AppEnv = "development"
     brain_mode: BrainMode = "hybrid"
 
@@ -39,6 +39,24 @@ class Settings(BaseSettings):
     enforce_separation_of_duties: bool = True
     cors_origins: str = "http://localhost:3000,http://localhost:5173"
     rate_limit_requests_per_minute: int = 180
+
+    # Enterprise SSO (opt-in; disabled by default so existing HS256 JWT auth is untouched)
+    sso_enabled: bool = False
+    sso_default_role: str = "viewer"
+    sso_group_role_map: str = (
+        '{"aegis-platform-admins":"platform_admin","aegis-msp-admins":"msp_admin",'
+        '"aegis-approvers":"sec_approver","aegis-analysts":"analyst","aegis-viewers":"viewer"}'
+    )
+    sso_oidc_issuer: str = ""
+    sso_oidc_audience: str = "aegisbrain"
+    sso_oidc_jwks_url: str = ""
+    sso_oidc_jwks_json: str = ""
+    sso_oidc_public_key_pem: str = ""
+    sso_saml_idp_entity_id: str = ""
+    sso_saml_sp_entity_id: str = "urn:aegisbrain:sp"
+    sso_saml_idp_cert_pem: str = ""
+    sso_saml_require_signature: bool = False
+    sso_session_ttl_seconds: int = 3600
 
     # Tiered LLM Router
     llm_provider: LLMProvider = "mock"
