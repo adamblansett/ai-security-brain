@@ -6,5 +6,5 @@ startCommand:
   commandFunction: |-
     (config) => ({
       command: "npx",
-      args: ["-y", "@adamblansett/ai-security-brain-mcp@0.2.0"]
+      args: ["-y", "@adamblansett/ai-security-brain-mcp@0.5.0"]
     })

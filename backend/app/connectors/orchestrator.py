@@ -113,7 +113,8 @@ def list_connectors(settings: Settings) -> list[dict[str, Any]]:
 
     native_collectors = [
         ("native-sarif-2.1", "Trivy / Semgrep / CodeQL / Gitleaks SARIF 2.1.0"),
-        ("native-cloud-iam", "AWS/GCP/Cloudflare IAM & Public Exposure"),
+        ("native-cloud-iam", "AWS / GCP / Azure / Cloudflare IAM & Public Exposure"),
+        ("native-siem-ingest", "Splunk HEC / Elastic ECS / Microsoft Sentinel SIEM Alerts"),
         ("native-github-ci", "GitHub Repos, Actions & Secret Drift"),
         ("native-idp-scim", "Okta / Google Workspace / Entra SCIM Audits"),
         ("native-alertmanager", "HMAC-SHA256 Alertmanager & TLS Expiry"),
@@ -135,7 +136,13 @@ def list_connectors(settings: Settings) -> list[dict[str, Any]]:
 
 
 _PULL_COLLECTOR_NAMES = frozenset(
-    {"github-collector", "aws-iam-collector", "okta-scim-collector"}
+    {
+        "github-collector",
+        "aws-iam-collector",
+        "okta-scim-collector",
+        "gcp-posture-collector",
+        "azure-posture-collector",
+    }
 )
 
 
