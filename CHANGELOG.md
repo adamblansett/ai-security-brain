@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.0 — 2026-12-29
+
+### Added
+- **Kubernetes Admission Webhook (OPA/Kyverno-aligned):** Added `backend/app/admission/service.py` enforcing 6 guardrails (`K8S-001`–`K8S-006`) in `enforce`/`audit` modes via `POST /api/v1/admission/validate` and `GET /api/v1/admission/policies`, plus `deploy/policies/opa/aegisbrain_admission.rego`, `deploy/policies/kyverno/aegisbrain-guardrails.yaml`, and optional Helm `admission-webhook.yaml` template.
+- **Scheduled Pull-Collector Daemon:** Added opt-in `CollectorScheduler` (`backend/app/connectors/scheduler.py`, `COLLECTOR_DAEMON_ENABLED=false` by default) exposing `/api/v1/collectors/daemon/status`, `/api/v1/collectors/schedules`, toggle, and manual `run-now` execution with audit logging.
+- **MSP Executive Reports (JSON / CSV / PDF 1.4):** Added `backend/app/reports/executive.py` exposing `/api/v1/reports/executive.{json,csv,pdf}` with spreadsheet formula-injection neutralization and a zero-dependency valid PDF 1.4 generator.
+- **15-Tool Stdio MCP Server (`@adamblansett/ai-security-brain-mcp@0.6.0`):** Added `validate_k8s_admission`, `list_collector_schedules`, and `get_executive_report`.
+
 ## v0.5.0 — 2026-12-27
 
 ### Added

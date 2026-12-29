@@ -1,0 +1,22 @@
+{{- if .Values.admissionWebhook.enabled }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: aegisbrain-admission-webhook
+webhooks:
+  - name: validate.aegisbrain.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: {{ .Values.admissionWebhook.failurePolicy | default "Fail" }}
+    clientConfig:
+      service:
+        name: aegisbrain-backend
+        namespace: {{ .Release.Namespace }}
+        path: "/api/v1/admission/validate?mode={{ .Values.admissionWebhook.mode | default "enforce" }}"
+        port: {{ .Values.backend.port }}
+    rules:
+      - operations: ["CREATE", "UPDATE"]
+        apiGroups: ["", "apps", "batch", "rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        resources: ["pods", "deployments", "statefulsets", "daemonsets", "cronjobs", "clusterroles", "clusterrolebindings"]
+{{- end }}

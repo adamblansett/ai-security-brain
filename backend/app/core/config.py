@@ -27,9 +27,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     app_name: str = "AegisBrain — AI IT Security Brain"
-    app_version: str = "0.5.0"
+    app_version: str = "0.6.0"
     app_env: AppEnv = "development"
     brain_mode: BrainMode = "hybrid"
+    collector_daemon_enabled: bool = False
 
     database_url: str = "sqlite+aiosqlite:///./security_brain.db"
     auth_secret_key: str = "dev-only-change-me-32-bytes-minimum-secret"
