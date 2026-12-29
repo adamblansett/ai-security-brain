@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import router as v1_router
+from app.connectors.scheduler import collector_scheduler
 from app.core.config import get_settings, validate_production_security
 from app.core.security import RateLimitMiddleware, SecurityHeadersMiddleware
 from app.db.session import init_db
@@ -22,8 +23,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     validate_production_security(settings)
     await init_db()
+    if settings.collector_daemon_enabled:
+        collector_scheduler.start()
     log.info("aegisbrain.started", env=settings.app_env, mode=settings.brain_mode)
-    yield
+    try:
+        yield
+    finally:
+        await collector_scheduler.stop()
 
 
 def create_app() -> FastAPI:

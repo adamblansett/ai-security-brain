@@ -152,6 +152,40 @@ export const TOOLS = [
     description: "Verify SHA-256 hash-chain integrity across AegisBrain audit events.",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "validate_k8s_admission",
+    description:
+      "Evaluate a Kubernetes AdmissionReview v1 payload against AegisBrain K8S-001..K8S-006 guardrails (enforce or audit mode).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        review: { type: "object" },
+        mode: { type: "string", enum: ["enforce", "audit"] },
+        tenant_id: { type: "string" },
+      },
+      required: ["review"],
+    },
+  },
+  {
+    name: "list_collector_schedules",
+    description: "List scheduled pull-collector daemon jobs and recent execution status.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tenant_id: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "get_executive_report",
+    description: "Fetch the MSP executive security posture report summary as JSON (or CSV/PDF path reference).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tenant_id: { type: "string" },
+      },
+    },
+  },
 ];
 
 export async function handleToolCall(name, args = {}, caller = callBrainApi) {
@@ -235,6 +269,22 @@ export async function handleToolCall(name, args = {}, caller = callBrainApi) {
       return caller(`/api/v1/compliance/posture?tenant_id=${encodeURIComponent(args.tenant_id)}`);
     case "verify_audit_chain":
       return caller("/api/v1/audit/verify");
+    case "validate_k8s_admission": {
+      const qs = new URLSearchParams({ mode: args.mode || "enforce" });
+      if (args.tenant_id) qs.set("tenant_id", args.tenant_id);
+      return caller(`/api/v1/admission/validate?${qs.toString()}`, {
+        method: "POST",
+        body: args.review,
+      });
+    }
+    case "list_collector_schedules": {
+      const qs = args.tenant_id ? `?tenant_id=${encodeURIComponent(args.tenant_id)}` : "";
+      return caller(`/api/v1/collectors/schedules${qs}`);
+    }
+    case "get_executive_report": {
+      const qs = args.tenant_id ? `?tenant_id=${encodeURIComponent(args.tenant_id)}` : "";
+      return caller(`/api/v1/reports/executive.json${qs}`);
+    }
     default:
       throw new Error(`Unknown MCP tool: ${name}`);
   }

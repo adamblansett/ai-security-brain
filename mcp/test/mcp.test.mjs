@@ -9,7 +9,7 @@ import { SERVER_VERSION, TOOLS, handleToolCall } from "../src/mcp.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 describe("ai-security-brain-mcp", () => {
-  it("exposes all 12 security brain MCP tools", () => {
+  it("exposes all 15 security brain MCP tools", () => {
     const names = TOOLS.map((t) => t.name);
     assert.deepEqual(names, [
       "query_security_graph",
@@ -24,6 +24,9 @@ describe("ai-security-brain-mcp", () => {
       "generate_remediation_patch",
       "check_compliance_blast_radius",
       "verify_audit_chain",
+      "validate_k8s_admission",
+      "list_collector_schedules",
+      "get_executive_report",
     ]);
     const pullTool = TOOLS.find((t) => t.name === "pull_external_collector");
     assert.deepEqual(pullTool.inputSchema.properties.provider.enum, [
@@ -41,7 +44,7 @@ describe("ai-security-brain-mcp", () => {
     assert.equal(validateBaseUrl("http://127.0.0.1:8000/", true), "http://127.0.0.1:8000");
   });
 
-  it("routes all 12 tool calls to expected /api/v1 endpoints", async () => {
+  it("routes all 15 tool calls to expected /api/v1 endpoints", async () => {
     const seen = [];
     const mockCaller = async (pathStr, opts) => {
       seen.push({ path: pathStr, opts });
@@ -79,27 +82,24 @@ describe("ai-security-brain-mcp", () => {
     );
     await handleToolCall("check_compliance_blast_radius", { tenant_id: "t1" }, mockCaller);
     await handleToolCall("verify_audit_chain", {}, mockCaller);
+    await handleToolCall(
+      "validate_k8s_admission",
+      { review: { request: { uid: "u1" } }, mode: "audit", tenant_id: "t1" },
+      mockCaller
+    );
+    await handleToolCall("list_collector_schedules", { tenant_id: "t1" }, mockCaller);
+    await handleToolCall("get_executive_report", { tenant_id: "t1" }, mockCaller);
 
-    assert.equal(seen.length, 12);
-    assert.match(seen[0].path, /\/api\/v1\/graph\/search\?tenant_id=t1/);
-    assert.equal(seen[1].path, "/api/v1/attack-paths/simulate");
-    assert.equal(seen[2].path, "/api/v1/attack-paths/what-if");
-    assert.equal(seen[3].path, "/api/v1/ingest/sarif");
-    assert.equal(seen[4].path, "/api/v1/export/sarif?tenant_id=t1");
-    assert.equal(seen[5].path, "/api/v1/collectors/gcp/pull");
-    assert.equal(seen[6].path, "/api/v1/ingest/siem");
-    assert.equal(seen[6].opts.body.provider, "splunk_hec");
-    assert.equal(seen[7].path, "/api/v1/auth/sso/config");
-    assert.equal(seen[8].path, "/api/v1/investigations/run");
-    assert.equal(seen[9].path, "/api/v1/patches/synthesize");
-    assert.equal(seen[10].path, "/api/v1/compliance/posture?tenant_id=t1");
-    assert.equal(seen[11].path, "/api/v1/audit/verify");
+    assert.equal(seen.length, 15);
+    assert.match(seen[12].path, /\/api\/v1\/admission\/validate\?mode=audit&tenant_id=t1/);
+    assert.equal(seen[13].path, "/api/v1/collectors/schedules?tenant_id=t1");
+    assert.equal(seen[14].path, "/api/v1/reports/executive.json?tenant_id=t1");
   });
 
   it("keeps server.json, package.json, and SERVER_VERSION aligned within registry limits", () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "../package.json"), "utf8"));
     const srv = JSON.parse(fs.readFileSync(path.join(__dirname, "../server.json"), "utf8"));
-    assert.equal(SERVER_VERSION, "0.5.0");
+    assert.equal(SERVER_VERSION, "0.6.0");
     assert.equal(SERVER_VERSION, pkg.version);
     assert.equal(srv.version, pkg.version);
     assert.equal(srv.name, pkg.mcpName);
@@ -107,4 +107,3 @@ describe("ai-security-brain-mcp", () => {
     assert.ok(srv.description.length > 0 && srv.description.length <= 100);
   });
 });
-

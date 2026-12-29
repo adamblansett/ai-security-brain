@@ -6,11 +6,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.admission.service import evaluate_admission_review, list_admission_policies
 from app.agents.pipeline import run_five_agent_investigation
 from app.compliance.service import (
     compile_signed_evidence_bundle,
@@ -32,6 +33,7 @@ from app.connectors.pull_collectors import (
     pull_github_security,
     pull_okta_scim,
 )
+from app.connectors.scheduler import collector_scheduler
 from app.core.config import Settings, get_settings
 from app.core.security import (
     ActorContext,
@@ -83,6 +85,11 @@ from app.realtime.events import (
     event_bus,
     list_alert_channels,
     upsert_alert_channel,
+)
+from app.reports.executive import (
+    build_executive_summary,
+    render_executive_csv,
+    render_executive_pdf,
 )
 from app.seed.demo import seed_demo_data
 from app.simulation.engine import simulate_attack_paths, simulate_what_if_remediation
@@ -1765,3 +1772,181 @@ async def audit_verify(
 async def pii_redact(req: PiiRedactRequest) -> dict[str, Any]:
     redacted, count = redact_pii_and_secrets(req.text)
     return {"redacted_text": redacted, "redaction_count": count}
+
+
+# --- v0.6.0: Kubernetes Admission Webhook (OPA/Kyverno-aligned) ---
+
+
+class CollectorScheduleCreateRequest(BaseModel):
+    tenant_id: str
+    provider: str
+    interval_seconds: int = Field(default=300, ge=60, le=86400)
+    enabled: bool = True
+    dry_run: bool = True
+
+
+@router.get("/admission/policies")
+async def get_admission_policies() -> dict[str, Any]:
+    return list_admission_policies()
+
+
+@router.post("/admission/validate")
+async def validate_k8s_admission(
+    request: Request,
+    mode: str = Query("enforce"),
+    tenant_id: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
+) -> dict[str, Any]:
+    review = await request.json()
+    result, violations = evaluate_admission_review(review, mode=mode)
+    if tenant_id:
+        await _require_tenant(db, tenant_id, actor)
+        await append_audit_event(
+            db,
+            tenant_id=tenant_id,
+            event_type="admission.evaluated",
+            actor_id=actor.actor_id,
+            payload={
+                "mode": mode,
+                "allowed": result["response"]["allowed"],
+                "violation_count": len(violations),
+            },
+        )
+        await db.commit()
+    return result
+
+
+# --- v0.6.0: Scheduled Pull-Collector Daemon ---
+
+
+@router.get("/collectors/daemon/status")
+async def get_collector_daemon_status() -> dict[str, Any]:
+    return collector_scheduler.status()
+
+
+@router.get("/collectors/schedules")
+async def list_collector_schedules(
+    tenant_id: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
+) -> dict[str, Any]:
+    if tenant_id:
+        await _require_tenant(db, tenant_id, actor)
+    rows = collector_scheduler.list_schedules(tenant_id=tenant_id)
+    return {"count": len(rows), "schedules": rows}
+
+
+@router.post("/collectors/schedules", status_code=201)
+async def create_collector_schedule(
+    req: CollectorScheduleCreateRequest,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(
+        require_roles("analyst", "sec_approver", "msp_admin", "platform_admin")
+    ),
+) -> dict[str, Any]:
+    await _require_tenant(db, req.tenant_id, actor)
+    try:
+        provider = normalize_pull_provider(req.provider)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    sched = collector_scheduler.create_schedule(
+        tenant_id=req.tenant_id,
+        provider=provider,
+        interval_seconds=req.interval_seconds,
+        enabled=req.enabled,
+        dry_run=req.dry_run,
+    )
+    await append_audit_event(
+        db,
+        tenant_id=req.tenant_id,
+        event_type="collector.schedule_created",
+        actor_id=actor.actor_id,
+        payload={"schedule_id": sched.id, "provider": provider},
+    )
+    await db.commit()
+    return sched.to_dict()
+
+
+@router.post("/collectors/schedules/{schedule_id}/toggle")
+async def toggle_collector_schedule(schedule_id: str) -> dict[str, Any]:
+    try:
+        sched = collector_scheduler.toggle_schedule(schedule_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return sched.to_dict()
+
+
+@router.post("/collectors/schedules/{schedule_id}/run-now")
+async def run_collector_schedule_now(
+    schedule_id: str,
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
+) -> dict[str, Any]:
+    sched = collector_scheduler.get_schedule(schedule_id)
+    if sched is None:
+        raise HTTPException(status_code=404, detail=f"Unknown schedule '{schedule_id}'")
+    await _require_tenant(db, sched.tenant_id, actor)
+    updated = collector_scheduler.record_run(
+        schedule_id,
+        status="ok",
+        summary={"mode": "manual_run_now", "provider": sched.provider, "dry_run": sched.dry_run},
+    )
+    await append_audit_event(
+        db,
+        tenant_id=sched.tenant_id,
+        event_type="collector.schedule_ran",
+        actor_id=actor.actor_id,
+        payload={"schedule_id": sched.id, "provider": sched.provider},
+    )
+    await db.commit()
+    return updated.to_dict()
+
+
+# --- v0.6.0: MSP Executive Reports (JSON / CSV / PDF 1.4) ---
+
+
+@router.get("/reports/executive.json")
+async def executive_report_json(
+    tenant_id: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
+) -> dict[str, Any]:
+    if tenant_id:
+        await _require_tenant(db, tenant_id, actor)
+    return await build_executive_summary(db, tenant_id=tenant_id)
+
+
+@router.get("/reports/executive.csv")
+async def executive_report_csv(
+    tenant_id: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
+) -> Response:
+    if tenant_id:
+        await _require_tenant(db, tenant_id, actor)
+    summary = await build_executive_summary(db, tenant_id=tenant_id)
+    csv_text = render_executive_csv(summary)
+    return Response(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="aegisbrain-executive-report.csv"'},
+    )
+
+
+@router.get("/reports/executive.pdf")
+async def executive_report_pdf(
+    tenant_id: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    actor: ActorContext = Depends(get_current_actor),
+) -> Response:
+    if tenant_id:
+        await _require_tenant(db, tenant_id, actor)
+    summary = await build_executive_summary(db, tenant_id=tenant_id)
+    pdf_bytes = render_executive_pdf(summary)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="aegisbrain-executive-report.pdf"'},
+    )
+

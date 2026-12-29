@@ -1,8 +1,8 @@
 {
   "name": "@adamblansett/ai-security-brain-mcp",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "mcpName": "io.github.adamblansett/ai-security-brain-mcp",
-  "description": "Zero-dependency 12-tool stdio MCP server exposing AegisBrain graph queries, What-If simulation, SARIF 2.1.0 ingest/export, GitHub/AWS/Okta/GCP/Azure pull collectors, Splunk/Elastic/Sentinel SIEM ingest, Enterprise OIDC/SAML SSO config, 5-agent investigations, dry-run patches, compliance, and SHA-256 audit verification.",
+  "description": "Zero-dependency 15-tool stdio MCP server exposing AegisBrain graph queries, What-If simulation, SARIF 2.1.0, pull collectors, SIEM ingest, SSO, K8s admission webhook, collector scheduler daemon, MSP executive reports, investigations, patches, compliance, and audit verification.",
   "type": "module",
   "license": "MIT",
   "bin": {
