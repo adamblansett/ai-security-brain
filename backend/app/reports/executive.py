@@ -186,6 +186,24 @@ def render_executive_pdf(summary: dict[str, Any]) -> bytes:
                 )
             )
 
+    lines.append(("F1", 8, "-" * 96))
+    lines.append(
+        (
+            "F1",
+            8,
+            "DISCLAIMER: AI-assisted security operations aid only; not legal, financial, or "
+            "compliance certification advice.",
+        )
+    )
+    lines.append(
+        (
+            "F1",
+            8,
+            "AI can make mistakes; validate independently before production action. "
+            "Provided 'as is' (MIT License) with no liability.",
+        )
+    )
+
     content_ops = ["BT"]
     y = 750
     for font_key, size, text in lines:

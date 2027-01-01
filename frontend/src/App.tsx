@@ -1710,6 +1710,16 @@ export default function App() {
           </div>
         )}
       </main>
+
+      <footer
+        role="contentinfo"
+        className="border-t border-slate-800 bg-slate-950/80 px-6 py-4 text-[11px] leading-relaxed text-slate-400"
+      >
+        <div className="mx-auto max-w-7xl">
+          <strong className="font-semibold text-slate-300">Important Security &amp; Legal Disclaimer:</strong>{' '}
+          AI-assisted security operations aid only—not professional security, financial, or legal advice, nor a guarantee of security or compliance certification. AI can make mistakes; validate all findings, attack paths, and proposed patches with qualified security engineers before production deployment. Provided &ldquo;as is&rdquo; under the MIT License at your own risk with no warranty or liability.
+        </div>
+      </footer>
     </div>
   );
 }
